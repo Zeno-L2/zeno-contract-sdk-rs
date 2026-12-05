@@ -1,7 +1,7 @@
 {
   "interface_version": 1,
   "encoding": "zeno-selector-v1",
-  "code_hash": "f7de3e6f84434ce1ade0c45d91c0720c36d2892db3eef80c1e742717753569ff",
+  "code_hash": "8a42b394b17414acfcd4240ecbda399049c48348aa500996e0f6ec07b35919c8",
   "methods": [
     {
       "name": "withdraw",

@@ -1,7 +1,7 @@
 {
   "interface_version": 1,
   "encoding": "zeno-selector-v1",
-  "code_hash": "2d60fccd65f92580ff920daf26fea6a62ba44473fe0ef85ab4d546b939ca8a5b",
+  "code_hash": "f37da9012a9701042d3726c88aa8d3bac81389238217ed47631fdbb60c376ee7",
   "methods": [
     {
       "name": "increment",

@@ -122,7 +122,7 @@ pub mod __private {
     /// length the runtime passed. The payload slice it returns points
     /// into a static buffer that a second call overwrites.
     pub unsafe fn enter(ptr: u32, len: u32) -> (Ctx, &'static [u8]) {
-        crate::frame::enter(ptr, len)
+        crate::frame::enter(ptr as usize, len as usize)
     }
 
     /// Encodes the call's effects with `r` as the return data and

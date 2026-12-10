@@ -1,0 +1,20 @@
+[package]
+name = "probe"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+doctest = false
+
+[dependencies]
+zeno-contract = { path = "../../crates/zeno-contract" }
+
+[dev-dependencies]
+zeno-testing = { path = "../../crates/zeno-testing" }
+
+[package.metadata.zeno]
+artifacts = [{ name = "probe" }]

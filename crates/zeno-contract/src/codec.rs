@@ -275,7 +275,7 @@ hash_codec!(Hash32, Caller, ContractId, CodeHash);
 
 impl sealed::Sealed for AssetId {}
 impl<'a> Codec<'a> for AssetId {
-    const ZENO_TYPE: &'static str = "bytes32";
+    const ZENO_TYPE: &'static str = "assetId";
     fn encode(&self, w: &mut Writer<'_>) {
         w.raw(&self.to_bytes());
     }
@@ -460,7 +460,7 @@ mod tests {
         assert_eq!(<u128 as Codec>::ZENO_TYPE, "u128");
         assert_eq!(<[u8; 20] as Codec>::ZENO_TYPE, "bytes20");
         assert_eq!(<Caller as Codec>::ZENO_TYPE, "hash");
-        assert_eq!(<AssetId as Codec>::ZENO_TYPE, "bytes32");
+        assert_eq!(<AssetId as Codec>::ZENO_TYPE, "assetId");
         assert_eq!(<L1Address as Codec>::ZENO_TYPE, "l1Address");
         assert_eq!(<&str as Codec>::ZENO_TYPE, "string");
         assert_eq!(<&[u8] as Codec>::ZENO_TYPE, "bytes");
@@ -516,7 +516,7 @@ mod tests {
     fn key_and_outputs_widths() {
         assert_eq!(<(Caller, AssetId) as Key>::ENCODED_LEN, 64);
         assert_eq!(<(Caller, AssetId) as Key>::FIELDS, 2);
-        assert_eq!(<(Caller, AssetId) as Key>::TYPES, ["hash", "bytes32"]);
+        assert_eq!(<(Caller, AssetId) as Key>::TYPES, ["hash", "assetId"]);
         assert_eq!(<(u64, bool) as Outputs>::COUNT, 2);
         assert_eq!(<() as Outputs>::COUNT, 0);
         assert_eq!(<u64 as Outputs>::TYPES, ["u64"]);
@@ -538,5 +538,42 @@ mod tests {
             <(U256, bool) as Outputs>::decode(&mut Reader::new(&[0; 32])),
             None
         );
+    }
+
+    #[test]
+    fn wide_integers_at_their_limits() {
+        round(u128::MAX, &[0xff; 16]);
+        let mut min = [0u8; 16];
+        min[0] = 0x80;
+        round(i128::MIN, &min);
+        let mut max = [0xffu8; 16];
+        max[0] = 0x7f;
+        round(i128::MAX, &max);
+    }
+
+    #[test]
+    fn array_names() {
+        assert_eq!(<[u8; 1] as Codec>::ZENO_TYPE, "bytes1");
+        assert_eq!(<[u8; 2] as Codec>::ZENO_TYPE, "bytes2");
+        assert_eq!(<[u8; 31] as Codec>::ZENO_TYPE, "bytes31");
+        assert_eq!(<[u8; 32] as Codec>::ZENO_TYPE, "bytes32");
+    }
+
+    #[test]
+    fn short_and_overlong_inputs_are_refused() {
+        assert_eq!(
+            <L1Address as Codec>::decode(&mut Reader::new(&[7; 19])),
+            None
+        );
+        let huge = [0xff, 0xff, 0xff, 0xff, 1, 2, 3];
+        assert_eq!(<&[u8]>::decode(&mut Reader::new(&huge)), None);
+        assert_eq!(<&str>::decode(&mut Reader::new(&huge)), None);
+    }
+
+    #[test]
+    fn outputs_decode_leaves_trailing_bytes() {
+        let mut r = Reader::new(&[1, 1, 0]);
+        assert_eq!(<(u8, bool) as Outputs>::decode(&mut r), Some((1, true)));
+        assert!(!r.is_empty());
     }
 }

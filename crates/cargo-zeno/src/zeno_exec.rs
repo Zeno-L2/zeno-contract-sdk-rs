@@ -1,6 +1,7 @@
 //! Finds, checks and runs the `zeno-exec` binary.
 
 use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -59,11 +60,39 @@ pub fn verify_sha256(path: &Path, want_hex: &str) -> Result<(), Diag> {
     ))
 }
 
+/// Refuses `path` when `pin` holds a SHA-256 for `platform` and the
+/// file's differs, with Z0202. Never deletes the file.
+pub fn check_pinned_sum(path: &Path, pin: &Pin, platform: Option<&str>) -> Result<(), Diag> {
+    let Some(want) = platform.and_then(|p| pin.sha256.get(p)) else {
+        return Ok(());
+    };
+    let bytes = std::fs::read(path)
+        .map_err(|e| diag("Z0209", format!("cannot read {}: {e}", path.display())))?;
+    let got = hex(&Sha256::digest(&bytes));
+    if got.eq_ignore_ascii_case(want) {
+        return Ok(());
+    }
+    Err(Diag::new(
+        "Z0202",
+        format!(
+            "{} has SHA-256 {got}, the pin wants {want}; build --check runs only the pinned release",
+            path.display()
+        ),
+        "unset ZENO_EXEC, or point it at the pinned release binary",
+    ))
+}
+
 /// Finds `zeno-exec`. Each step reports one note; the first step that
-/// yields a binary wins.
-pub fn resolve(root: &Path, pin: &Pin, note: &mut dyn FnMut(String)) -> Result<PathBuf, Diag> {
+/// yields a binary wins. `env` reads the environment variables
+/// `ZENO_EXEC`, `HOME` and `ZENO_EXEC_SIBLING`.
+pub fn resolve(
+    root: &Path,
+    pin: &Pin,
+    env: &dyn Fn(&str) -> Option<OsString>,
+    note: &mut dyn FnMut(String),
+) -> Result<PathBuf, Diag> {
     // Step 1: the ZENO_EXEC variable.
-    match std::env::var_os("ZENO_EXEC").filter(|v| !v.is_empty()) {
+    match env("ZENO_EXEC").filter(|v| !v.is_empty()) {
         None => note("zeno-exec: ZENO_EXEC skipped: not set".into()),
         Some(v) => {
             let path = std::path::absolute(&v).unwrap_or_else(|_| PathBuf::from(&v));
@@ -84,7 +113,7 @@ pub fn resolve(root: &Path, pin: &Pin, note: &mut dyn FnMut(String)) -> Result<P
         (Some(p), None) => format!("no checksum pinned for {p}"),
         _ => String::new(),
     };
-    let cache_dir = std::env::var_os("HOME").map(|h| {
+    let cache_dir = env("HOME").map(|h| {
         PathBuf::from(h)
             .join(".cache/zeno/zeno-exec")
             .join(&pin.version)
@@ -116,9 +145,12 @@ pub fn resolve(root: &Path, pin: &Pin, note: &mut dyn FnMut(String)) -> Result<P
         }
     }
 
-    // Step 4: the sibling zeno-executor checkout.
+    // Step 4: the sibling zeno-executor checkout, built only when
+    // ZENO_EXEC_SIBLING is 1.
     let sibling = root.join("../zeno-executor");
-    if sibling.join("cmd/zeno-exec").is_dir() {
+    if env("ZENO_EXEC_SIBLING").is_none_or(|v| v != "1") {
+        note("zeno-exec: sibling skipped: ZENO_EXEC_SIBLING is not 1".into());
+    } else if sibling.join("cmd/zeno-exec").is_dir() {
         let out = root.join("target/zeno/zeno-exec");
         let built = std::fs::create_dir_all(root.join("target/zeno"))
             .map_err(|e| e.to_string())
@@ -158,7 +190,7 @@ pub fn resolve(root: &Path, pin: &Pin, note: &mut dyn FnMut(String)) -> Result<P
     Err(diag(
         "Z0201",
         format!(
-            "no zeno-exec found: set ZENO_EXEC, pin a release (https://github.com/Zeno-L2/zeno-executor/releases/download/zeno-exec-v{}/zeno-exec-<platform>) or check out zeno-executor at {}",
+            "no zeno-exec found: set ZENO_EXEC, pin a release (https://github.com/Zeno-L2/zeno-executor/releases/download/zeno-exec-v{}/zeno-exec-<platform>) or set ZENO_EXEC_SIBLING=1 to build zeno-executor at {}",
             pin.version,
             sibling.display()
         ),
@@ -286,8 +318,8 @@ pub fn version(exec: &Path) -> Result<Version, Diag> {
     })
 }
 
-/// Returns the warnings and, when the revision differs under `strict`,
-/// the error.
+/// Returns the warnings and, under `strict`, the error: a revision that
+/// differs from the pin, else a binary built from a modified tree.
 pub fn check_revision(v: &Version, pin: &Pin, strict: bool) -> (Vec<Diag>, Option<Diag>) {
     let mut warnings = Vec::new();
     let mut error = None;
@@ -306,7 +338,12 @@ pub fn check_revision(v: &Version, pin: &Pin, strict: bool) -> (Vec<Diag>, Optio
         }
     }
     if v.modified {
-        warnings.push(diag("Z0206", "zeno-exec was built from a modified tree"));
+        let d = diag("Z0206", "zeno-exec was built from a modified tree");
+        if strict && error.is_none() {
+            error = Some(d);
+        } else {
+            warnings.push(d);
+        }
     }
     (warnings, error)
 }
@@ -420,15 +457,12 @@ mod tests {
     #[test]
     fn pin_parses() {
         let p = pin();
-        assert_eq!(p.version, "0.1.0");
+        assert_eq!(p.version, "0.1.1");
         assert_eq!(p.revision.len(), 40);
         assert!(p.revision.bytes().all(|b| b.is_ascii_hexdigit()));
-        let platforms: Vec<&str> = p.sha256.keys().map(String::as_str).collect();
-        assert_eq!(
-            platforms,
-            ["darwin-amd64", "darwin-arm64", "linux-amd64", "linux-arm64"]
-        );
-        for sum in p.sha256.values() {
+        let platforms = ["darwin-amd64", "darwin-arm64", "linux-amd64", "linux-arm64"];
+        for (platform, sum) in &p.sha256 {
+            assert!(platforms.contains(&platform.as_str()));
             assert_eq!(sum.len(), 64);
             assert!(sum.bytes().all(|b| b.is_ascii_hexdigit()));
         }
@@ -558,5 +592,79 @@ mod tests {
         let (warnings, _) = check_revision(&dirty, &p, true);
         assert_eq!(warnings.len(), 1);
         assert_eq!(warnings[0].code, "Z0206");
+    }
+
+    fn scratch_dir(tag: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("cargo-zeno-{tag}-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn the_sibling_is_built_only_on_request() {
+        let t = scratch_dir("sibling");
+        std::fs::create_dir_all(t.join("ws")).unwrap();
+        std::fs::create_dir_all(t.join("zeno-executor/cmd/zeno-exec")).unwrap();
+        for value in [None, Some("0"), Some("")] {
+            let env = |k: &str| {
+                (k == "ZENO_EXEC_SIBLING")
+                    .then(|| value.map(OsString::from))
+                    .flatten()
+            };
+            let mut notes = Vec::new();
+            let err = resolve(&t.join("ws"), &pin(), &env, &mut |n| notes.push(n)).unwrap_err();
+            assert_eq!(err.code, "Z0201", "{value:?}");
+            assert!(err.message.contains("ZENO_EXEC_SIBLING"), "{err:?}");
+            let sibling: Vec<_> = notes.iter().filter(|n| n.contains("sibling")).collect();
+            assert_eq!(
+                sibling,
+                ["zeno-exec: sibling skipped: ZENO_EXEC_SIBLING is not 1"],
+                "{value:?}"
+            );
+            assert!(!t.join("ws/target/zeno/zeno-exec").exists(), "{value:?}");
+        }
+        std::fs::remove_dir_all(&t).unwrap();
+    }
+
+    #[test]
+    fn check_revision_warns_or_fails_on_a_modified_tree() {
+        let p = pin();
+        let modified = Version {
+            version: "devel".into(),
+            revision: p.revision.clone(),
+            modified: true,
+        };
+        let (warnings, error) = check_revision(&modified, &p, true);
+        assert!(warnings.is_empty());
+        assert_eq!(error.unwrap().code, "Z0206");
+        let (warnings, error) = check_revision(&modified, &p, false);
+        assert_eq!(warnings.len(), 1);
+        assert_eq!(warnings[0].code, "Z0206");
+        assert!(error.is_none());
+    }
+
+    #[test]
+    fn check_pinned_sum_refuses_another_binary() {
+        let pin = Pin {
+            version: "0.0.0".into(),
+            revision: "0".repeat(40),
+            sha256: BTreeMap::from([("linux-amd64".to_string(), hex(&Sha256::digest(b"abc")))]),
+        };
+        let bad = temp_file("pinned-bad", b"abd");
+        let err = check_pinned_sum(&bad, &pin, Some("linux-amd64")).unwrap_err();
+        assert_eq!(err.code, "Z0202");
+        assert!(bad.exists());
+        assert!(check_pinned_sum(&bad, &pin, Some("darwin-arm64")).is_ok());
+        assert!(check_pinned_sum(&bad, &pin, None).is_ok());
+        std::fs::remove_file(&bad).unwrap();
+
+        let good = temp_file("pinned-good", b"abc");
+        assert!(check_pinned_sum(&good, &pin, Some("linux-amd64")).is_ok());
+        std::fs::remove_file(&good).unwrap();
     }
 }

@@ -104,7 +104,50 @@ pub mod __private {
     pub use crate::codec::{Codec, Fixed, Key, Outputs, Reader};
     pub use crate::codes;
     #[cfg(not(target_arch = "wasm32"))]
-    pub use crate::interface::{Field, Interface, interface_file_test};
+    pub use crate::interface::{Field, INTERFACE_SECTION, Interface, interface_file_test};
+    pub use crate::storage::MAX_UNHASHED;
+
+    /// The byte length of the record `record` builds from `parts`.
+    pub const fn record_len(parts: &[&[u8]]) -> usize {
+        let mut n = 4;
+        let mut i = 0;
+        while i < parts.len() {
+            n += 4 + parts[i].len();
+            i += 1;
+        }
+        n
+    }
+
+    const fn put(out: &mut [u8], at: usize, bytes: &[u8]) -> usize {
+        let mut i = 0;
+        while i < bytes.len() {
+            out[at + i] = bytes[i];
+            i += 1;
+        }
+        at + bytes.len()
+    }
+
+    /// Builds a record: the length of the rest as a `u32` big-endian,
+    /// then each part behind its own `u32` big-endian length. `N` must
+    /// equal `record_len(parts)`.
+    pub const fn record<const N: usize>(parts: &[&[u8]]) -> [u8; N] {
+        assert!(N == record_len(parts), "the record length is wrong");
+        let mut out = [0u8; N];
+        let mut at = put(&mut out, 0, &((N - 4) as u32).to_be_bytes());
+        let mut i = 0;
+        while i < parts.len() {
+            at = put(&mut out, at, &(parts[i].len() as u32).to_be_bytes());
+            at = put(&mut out, at, parts[i]);
+            i += 1;
+        }
+        out
+    }
+
+    /// `types[i]`, or "" when `i` is out of range, so a `returns(...)`
+    /// or `key(...)` count mismatch reports only Z0106 or Z0118.
+    pub const fn type_at(types: &[&'static str], i: usize) -> &'static str {
+        if i < types.len() { types[i] } else { "" }
+    }
 
     use crate::abort::{abort_with, codes as c};
     use crate::{ContractError, Ctx, Writer, effects};
@@ -181,4 +224,14 @@ pub mod __private {
             crate::U256::ZERO
         };
     }
+}
+
+#[cfg(all(feature = "fuzzing", target_arch = "wasm32"))]
+compile_error!("the fuzzing feature is for fuzz/ only");
+
+/// The effects encoder, for the fuzz targets in `fuzz/` only.
+#[cfg(feature = "fuzzing")]
+#[doc(hidden)]
+pub mod __fuzz {
+    pub use crate::effects::Effects;
 }

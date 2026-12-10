@@ -12,7 +12,7 @@ const MAX_KEY_BYTES: usize = 128;
 /// The largest encoded key length that stays unhashed. An unhashed
 /// local key is then at most 31 bytes, shorter than any hashed key (32
 /// bytes), so no two entries share a local key.
-const MAX_UNHASHED: usize = 30;
+pub const MAX_UNHASHED: usize = 30;
 
 /// One value at the namespace byte `ns`.
 pub struct Item<V> {
@@ -28,8 +28,9 @@ pub struct Map<K, V> {
 
 impl<V: Fixed> Item<V> {
     /// Declares the entry. `#[storage(0xNN)]` inside a `#[contract]`
-    /// module supplies the namespace. Evaluated anywhere else it fails
-    /// to compile with Z0119.
+    /// module supplies the namespace. In a `const` or `static`
+    /// initializer anywhere else it fails to compile with Z0119; called
+    /// at run time it panics, which aborts -8.
     #[allow(clippy::new_without_default)]
     pub const fn new() -> Self {
         panic!(
@@ -39,6 +40,10 @@ impl<V: Fixed> Item<V> {
 
     #[doc(hidden)]
     pub const fn __with_namespace(ns: u8) -> Self {
+        assert!(
+            ns != 0,
+            "Z0116: namespace 0x00 is reserved for runtime keys\nfix: use a namespace from 0x01 to 0xff"
+        );
         Item {
             ns,
             _value: PhantomData,
@@ -65,8 +70,10 @@ impl<V: Fixed> Item<V> {
 
 impl<K: Key, V: Fixed> Map<K, V> {
     /// Declares the entry. `#[storage(0xNN, key(a, b))]` inside a
-    /// `#[contract]` module supplies the namespace and key names.
-    /// Evaluated anywhere else it fails to compile with Z0119.
+    /// `#[contract]` module supplies the namespace and key names. In a
+    /// `const` or `static` initializer anywhere else it fails to
+    /// compile with Z0119; called at run time it panics, which aborts
+    /// -8.
     #[allow(clippy::new_without_default)]
     pub const fn new() -> Self {
         panic!(
@@ -76,6 +83,10 @@ impl<K: Key, V: Fixed> Map<K, V> {
 
     #[doc(hidden)]
     pub const fn __with_namespace(ns: u8) -> Self {
+        assert!(
+            ns != 0,
+            "Z0116: namespace 0x00 is reserved for runtime keys\nfix: use a namespace from 0x01 to 0xff"
+        );
         Map {
             ns,
             _entry: PhantomData,
@@ -260,6 +271,66 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    #[should_panic(expected = "Z0116")]
+    fn item_namespace_zero_is_refused() {
+        let _ = Item::<u8>::__with_namespace(0);
+    }
+
+    #[test]
+    #[should_panic(expected = "Z0116")]
+    fn map_namespace_zero_is_refused() {
+        let _ = Map::<u8, u8>::__with_namespace(0);
+    }
+
+    #[test]
+    #[should_panic(expected = "Z0119")]
+    fn new_at_run_time_panics_with_z0119() {
+        let _ = Map::<u8, u8>::new();
+    }
+
+    #[test]
+    #[should_panic(expected = "Z0119")]
+    fn item_new_at_run_time_panics_with_z0119() {
+        let _ = Item::<u8>::new();
+    }
+
+    fn put_leaf(key: &[u8], leaf: &[u8]) {
+        env::TEST_STORE.with(|s| s.borrow_mut().insert(key.to_vec(), leaf.to_vec()));
+    }
+
+    /// The panic message of `load::<u64>(key)`, or `None` when it
+    /// returns.
+    fn load_panic(key: &[u8]) -> Option<std::string::String> {
+        let err = std::panic::catch_unwind(|| load::<u64>(key)).err()?;
+        err.downcast_ref::<std::string::String>()
+            .cloned()
+            .or_else(|| err.downcast_ref::<&str>().map(|s| (*s).into()))
+    }
+
+    /// The only test that touches the call's shared effects.
+    #[test]
+    fn load_follows_the_overlay_then_the_host() {
+        effects::with(|e| *e = effects::Effects::new());
+        put_leaf(&[1], &7u64.to_be_bytes());
+        assert_eq!(load::<u64>(&[1]), Some(7));
+        assert_eq!(load::<u64>(&[2]), None);
+
+        store::<u64>(&[1], None);
+        assert_eq!(load::<u64>(&[1]), None);
+
+        store(&[1], Some(&9u64));
+        assert_eq!(load::<u64>(&[1]), Some(9));
+
+        for len in [0, 7, 9] {
+            put_leaf(&[3], &std::vec![0u8; len]);
+            let message = load_panic(&[3]).unwrap_or_else(|| panic!("{len} bytes loaded"));
+            assert!(message.contains("abort -6"), "{len} bytes: {message}");
+        }
+        put_leaf(&[3], &[0u8; 8]);
+        assert_eq!(load::<u64>(&[3]), Some(0));
     }
 
     #[test]

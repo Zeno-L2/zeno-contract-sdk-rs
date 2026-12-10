@@ -1,6 +1,6 @@
 # Testing
 
-`cargo zeno test` rebuilds the artifacts, then runs each contract crate's tests (`cargo test --lib`) against `zeno-exec`. It sets `ZENO_FRESH=1`, which proves to the harness that the artifacts are current. A contract test run any other way, such as a plain `cargo test`, panics `Z0402`. Run host-only crates with `cargo test --workspace --exclude <contract crates>`.
+`cargo zeno test` rebuilds the artifacts, then runs each contract crate's tests (`cargo test --lib`) against `zeno-exec`. It sets `ZENO_FRESH` to the `name=code_hash` pairs of the artifacts it just built, joined by `,`. The harness deploys only a listed artifact, and only when its `.wasm`, `.interface.json` and `.hashes.json` carry the listed code hash. A contract test run any other way, such as a plain `cargo test`, panics `Z0402`. Run host-only crates with `cargo test --workspace --exclude <contract crates>`.
 
 Tests use `zeno-testing`, which drives one `zeno-exec run` session per `TestDomain`. Add it as a dev-dependency, and start the test file with `extern crate std;` and `use zeno_testing::*;`.
 
@@ -10,7 +10,7 @@ Tests use `zeno-testing`, which drives one `zeno-exec run` session per `TestDoma
 |---|---|
 | `TestDomain::new()` | starts a session |
 | `account(n)` | the account with address `0x00` followed by 19 bytes of `n` |
-| `deploy(artifact, &from)` | deploys the artifact by name with `from` as owner |
+| `deploy(artifact, &from)` | deploys the artifact by name with the policy and owner of its `.hashes.json` metadata when it has any, else with `from` as owner |
 | `deploy_immutable(artifact, &from)` | deploys the artifact as immutable |
 | `contract_at(id)` | a handle for a contract id; `call` works only on ids that `deploy` produced |
 | `call(&c, &from, method, args)` | calls a method; `args` is a tuple, `()` for none |
@@ -22,8 +22,16 @@ Tests use `zeno-testing`, which drives one `zeno-exec run` session per `TestDoma
 | `buy_storage(&c, &from, bytes)` | buys storage quota |
 | `set_storage(&c, local_key, value)` | writes a local key directly; `None` deletes it |
 | `storage(&c, local_key)` | reads a local key |
+| `set_plasma_limit(limit)` | sets the plasma limit of every later `call` and `deposit` |
+| `set_withdrawal_cap(asset, amount)` | sets the withdrawal cap of one asset |
 
 Buy storage before the first call that writes. Without it the call fails with `STORAGE_QUOTA_EXCEEDED` and refunds the deposit.
+
+## Limits
+
+- Every `call` and `deposit` carries a plasma limit of 100,000,000 (`DEFAULT_PLASMA_LIMIT`), the most one input may use on chain. `set_plasma_limit` changes it for the later calls. A limit below the module's load cost gives `Status::OutOfGas` with `gas_used` equal to the limit. A limit above 100,000,000 makes `zeno-exec` refuse the call (`Z0406`).
+- Every asset's withdrawal cap starts at 2^256 - 1, as Settlement writes it on an asset's first deposit. `set_withdrawal_cap` lowers it to the domain's configured value. The harness applies the cap to each input, while Settlement also applies it to each batch's total.
+- A withdrawal or burn above the contract's custody balance ends in `RUNTIME_FAULT`.
 
 ## Receipt
 
@@ -52,7 +60,7 @@ let key = sha3_256(&[&[0x01], &account.caller().to_bytes(), &asset.to_bytes()]);
 
 ## A test-only artifact
 
-A feature set in `[package.metadata.zeno]` builds an artifact with extra methods for tests. Tests deploy it by its artifact name. The reference vault builds `vault-testhook` from the `test-hook` feature, which adds `claim_partial`. The tests must compile with and without the feature, because the interface step compiles them with it and `cargo zeno test` compiles them without it.
+A feature set in `[package.metadata.zeno]` builds an artifact with extra methods for tests. Tests deploy it by its artifact name. The reference vault builds `vault-testhook` from the `test-hook` feature, which adds `claim_partial`. `cargo zeno test` compiles the tests without the feature, so they reach the hook only through the deployed artifact.
 
 Never deploy a test-only artifact. A hook still runs on real deposits if someone deploys it, so it must keep the ledger's invariants: credit no more than it claims, and never write a balance directly.
 

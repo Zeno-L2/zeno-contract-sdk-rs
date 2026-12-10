@@ -1,0 +1,40 @@
+[package]
+name = "zeno-contract-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[workspace]
+
+[dependencies]
+libfuzzer-sys = "0.4"
+arbitrary = { version = "1", features = ["derive"] }
+zeno-contract = { path = "../crates/zeno-contract", features = ["fuzzing"] }
+syn = { version = "2", features = ["full", "visit-mut"] }
+quote = "1"
+proc-macro2 = "1"
+sha3 = { version = "=0.10.8", default-features = false }
+
+[[bin]]
+name = "codec_roundtrip"
+path = "fuzz_targets/codec_roundtrip.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "effects_grammar"
+path = "fuzz_targets/effects_grammar.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "macro_expand"
+path = "fuzz_targets/macro_expand.rs"
+test = false
+doc = false
+bench = false

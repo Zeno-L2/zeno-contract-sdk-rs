@@ -151,7 +151,7 @@ fn attrs_mut(item: &mut Item) -> Option<&mut Vec<Attribute>> {
     }
 }
 
-fn item_ident(item: &Item) -> Option<&Ident> {
+pub(crate) fn item_ident(item: &Item) -> Option<&Ident> {
     match item {
         Item::Fn(i) => Some(&i.sig.ident),
         Item::Struct(i) => Some(&i.ident),
@@ -352,6 +352,17 @@ pub fn parse(mut module: ItemMod) -> Result<Model, syn::Error> {
                     s.namespace
                 ),
                 "give each entry its own namespace",
+            ));
+        }
+        if storage[..i]
+            .iter()
+            .any(|o| o.ident != s.ident && o.name == s.name)
+        {
+            errs.push(error(
+                "Z0117",
+                &s.ident,
+                &format!("storage name `{}` is used by an earlier entry", s.name),
+                "give each entry its own name",
             ));
         }
     }

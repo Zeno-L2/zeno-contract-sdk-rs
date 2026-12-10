@@ -25,7 +25,11 @@ jobs:
       - name: clippy
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - name: host tests
-        run: cargo test --locked --workspace --exclude counter --exclude vault
+        run: cargo test --locked --workspace --exclude counter --exclude vault --exclude probe
+      - name: interface goldens
+        run: |
+          cargo test --locked -p counter -p vault --lib interface_golden
+          cargo test --locked -p counter -p vault --features counter/v2,vault/test-hook --lib interface_golden
       # With checksums pinned, cargo zeno downloads the pinned zeno-exec
       # release into the cache; the later steps run that binary.
       - name: artifacts are reproducible
@@ -40,10 +44,10 @@ jobs:
         run: |
           WS=$(pwd -P)
           ZENO_REQUIRE_WASM_TESTS=1 ZENO_SESSION_DIR="$WS/target/zeno" \
-          ZENO_LAYOUT_WASM="$WS/target/zeno/counter.wasm $WS/target/zeno/counter-v2.wasm $WS/target/zeno/vault-shape.wasm $WS/target/zeno/vault.wasm $WS/target/zeno/vault-testhook.wasm" \
+          ZENO_LAYOUT_WASM="$WS/target/zeno/counter.wasm $WS/target/zeno/counter-v2.wasm $WS/target/zeno/vault-shape.wasm $WS/target/zeno/vault.wasm $WS/target/zeno/vault-testhook.wasm $WS/target/zeno/probe.wasm" \
             cargo test --locked -p zeno-contract --test layout --test session
           ZENO_REQUIRE_WASM_TESTS=1 \
-            cargo test --locked -p cargo-zeno --test check_mode --test guide_snippets
+            cargo test --locked -p cargo-zeno --test check_mode --test guide_snippets --test interface_source
       - name: scaffold
         run: |
           WS=$(pwd -P)
@@ -53,3 +57,32 @@ jobs:
           cargo zeno new demo --sdk-path "$WS"
           cd demo
           cargo zeno test
+
+  # Each target runs for 60 s on a nightly pinned by date, from an
+  # empty corpus except macro_expand's checked-in seeds, and an input
+  # that runs over 10 s fails as a timeout. The fixed-seed tests in the
+  # test job check the same properties on stable. A failure prints the
+  # input's Debug form (for macro_expand, also the module text), from
+  # which a developer writes a regression test.
+  fuzz:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [codec_roundtrip, effects_grammar, macro_expand]
+    env:
+      FUZZ_TOOLCHAIN: nightly-2026-12-01
+      CARGO_FUZZ_VERSION: 0.13.2
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: nightly toolchain
+        run: rustup toolchain install "$FUZZ_TOOLCHAIN" --profile minimal
+      - name: cargo-fuzz
+        run: cargo "+$FUZZ_TOOLCHAIN" install cargo-fuzz --version "$CARGO_FUZZ_VERSION" --locked
+      - name: fuzz lockfile is current
+        run: cargo "+$FUZZ_TOOLCHAIN" fetch --locked --manifest-path fuzz/Cargo.toml
+      - name: fuzz ${{ matrix.target }} for 60 seconds
+        run: cargo "+$FUZZ_TOOLCHAIN" fuzz run "${{ matrix.target }}" -- -max_total_time=60 -timeout=10

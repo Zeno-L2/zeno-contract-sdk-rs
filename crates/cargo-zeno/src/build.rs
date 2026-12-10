@@ -1,6 +1,7 @@
 //! Workspace loading, the wasm build and the reproducibility check.
 
 use std::collections::BTreeSet;
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -8,6 +9,7 @@ use crate::diag::{ArtifactReport, Diag, Report};
 use crate::explain;
 use crate::strip;
 use crate::zeno_exec::{self, Validated};
+use zeno_contract::__private::{INTERFACE_SECTION, Interface};
 
 pub struct Workspace {
     pub root: PathBuf,
@@ -41,12 +43,15 @@ pub fn cargo_bin() -> PathBuf {
 }
 
 /// A cargo command whose output goes to stderr and whose environment
-/// cannot override the checked profile.
+/// cannot override the checked profile or the compiler: `RUSTC=rustc`
+/// outranks a `build.rustc` configuration key, so cargo runs the
+/// compiler that `rustc -vV` reports from the workspace root.
 pub fn cargo_command(cargo: &Path, dir: &Path) -> Command {
     let mut cmd = Command::new(cargo);
     cmd.current_dir(dir)
         .stdout(Stdio::from(std::io::stderr()))
         .stderr(Stdio::from(std::io::stderr()))
+        .env("RUSTC", "rustc")
         .env_remove("CARGO_INCREMENTAL");
     for (k, _) in std::env::vars_os() {
         if k.to_string_lossy().starts_with("CARGO_PROFILE_") {
@@ -54,6 +59,126 @@ pub fn cargo_command(cargo: &Path, dir: &Path) -> Command {
         }
     }
     cmd
+}
+
+/// `release` and `commit-hash` of `rustc -vV` output, joined by one
+/// space; `None` when either line is missing.
+fn parse_rustc_version(text: &str) -> Option<String> {
+    let field = |key: &str| {
+        text.lines()
+            .find_map(|l| l.strip_prefix(key))
+            .map(str::trim)
+    };
+    Some(format!(
+        "{} {}",
+        field("release: ")?,
+        field("commit-hash: ")?
+    ))
+}
+
+/// `rustc -vV` with `dir` as its current directory, so the toolchain
+/// file that applies to `dir` selects the compiler.
+fn rustc_command(dir: &Path) -> Command {
+    let mut cmd = Command::new("rustc");
+    cmd.arg("-vV").current_dir(dir);
+    cmd
+}
+
+/// `parse_rustc_version` of `rustc_command(dir)`'s output.
+fn rustc_version(dir: &Path) -> Result<String, Diag> {
+    let out = rustc_command(dir)
+        .stderr(Stdio::from(std::io::stderr()))
+        .output()
+        .map_err(|e| diag("Z0209", format!("cannot run rustc -vV: {e}")))?;
+    if !out.status.success() {
+        return Err(diag(
+            "Z0209",
+            format!("rustc -vV exited with {}", out.status),
+        ));
+    }
+    parse_rustc_version(&String::from_utf8_lossy(&out.stdout))
+        .ok_or_else(|| diag("Z0209", "rustc -vV printed no release or commit-hash line"))
+}
+
+/// The revision a `zeno-exec version` reports, with `+modified`
+/// appended when it was built from a modified tree.
+fn exec_revision(v: &zeno_exec::Version) -> String {
+    if v.modified {
+        format!("{}+modified", v.revision)
+    } else {
+        v.revision.clone()
+    }
+}
+
+/// `cargo_home` when set and not empty, else `home` joined with
+/// `.cargo`; `None` when neither is set.
+fn cargo_home_from(cargo_home: Option<OsString>, home: Option<OsString>) -> Option<PathBuf> {
+    cargo_home
+        .filter(|c| !c.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| home.map(|h| PathBuf::from(h).join(".cargo")))
+}
+
+/// `cargo_home_from` over the `CARGO_HOME` and `HOME` variables.
+fn cargo_home() -> Option<PathBuf> {
+    cargo_home_from(std::env::var_os("CARGO_HOME"), std::env::var_os("HOME"))
+}
+
+/// Refuses `[profile.release]`, a subtable of it, or an `include` key
+/// in any cargo configuration file read for a build run in `dir`: the
+/// `.cargo/config.toml` and `.cargo/config` of `dir` and each ancestor,
+/// then `config.toml` and `config` in `cargo_home`. A configuration
+/// profile would change the build while the workspace manifest looks
+/// right, and an included file is not read here.
+fn check_config_profiles(dir: &Path, cargo_home: Option<&Path>) -> Result<(), Diag> {
+    let mut files = Vec::new();
+    for ancestor in dir.ancestors() {
+        for name in ["config.toml", "config"] {
+            files.push(ancestor.join(".cargo").join(name));
+        }
+    }
+    if let Some(home) = cargo_home {
+        for name in ["config.toml", "config"] {
+            files.push(home.join(name));
+        }
+    }
+    for path in files {
+        if !path.is_file() {
+            continue;
+        }
+        let text = std::fs::read_to_string(&path).map_err(|e| io_err("read", &path, e))?;
+        let doc: toml::Table = toml::from_str(&text).map_err(|e| {
+            diag(
+                "Z0209",
+                format!(
+                    "cannot parse the cargo configuration file {}: {e}",
+                    path.display()
+                ),
+            )
+        })?;
+        let has_release = doc
+            .get("profile")
+            .and_then(|p| p.as_table())
+            .is_some_and(|p| p.contains_key("release"));
+        if has_release {
+            return Err(Diag::new(
+                "Z0203",
+                format!("{} sets [profile.release]", path.display()),
+                format!(
+                    "remove [profile.release] from {}; the release profile comes only from the workspace Cargo.toml",
+                    path.display()
+                ),
+            ));
+        }
+        if doc.contains_key("include") {
+            return Err(Diag::new(
+                "Z0203",
+                format!("{} includes other configuration files", path.display()),
+                format!("remove the include key from {}", path.display()),
+            ));
+        }
+    }
+    Ok(())
 }
 
 pub fn load_workspace(cargo: &Path, cwd: &Path) -> Result<Workspace, Diag> {
@@ -85,6 +210,7 @@ pub fn load_workspace(cargo: &Path, cwd: &Path) -> Result<Workspace, Diag> {
         )
     })?;
     check_profile(&manifest)?;
+    check_config_profiles(&root, cargo_home().as_deref())?;
 
     let mut crates = Vec::new();
     for pkg in meta["packages"].as_array().into_iter().flatten() {
@@ -316,10 +442,7 @@ fn rel(root: &Path, path: &Path) -> String {
 /// under `target/zeno` and copies them into each crate's `artifacts`.
 pub fn build(ws: &Workspace, exec: &Path, report: &mut Report) -> Result<(), Diag> {
     let cargo = cargo_bin();
-    let cargo_home = std::env::var_os("CARGO_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cargo")))
-        .unwrap_or_default();
+    let cargo_home = cargo_home().unwrap_or_default();
     let flags = [
         "-C".to_string(),
         "link-arg=--stack-first".into(),
@@ -332,7 +455,10 @@ pub fn build(ws: &Workspace, exec: &Path, report: &mut Report) -> Result<(), Dia
     .join("\x1f");
     let stage = ws.root.join("target/zeno");
     std::fs::create_dir_all(&stage).map_err(|e| io_err("create", &stage, e))?;
+    let rustc = rustc_version(&ws.root)?;
+    let exec_revision = exec_revision(&zeno_exec::version(exec)?);
 
+    let mut staged: Vec<(PathBuf, &String)> = Vec::new();
     for krate in &ws.crates {
         for art in &krate.artifacts {
             let name = &art.name;
@@ -377,45 +503,20 @@ pub fn build(ws: &Workspace, exec: &Path, report: &mut Report) -> Result<(), Dia
                 ));
             }
 
-            // 4. The interface file.
+            // 4. The interface file, from the records in the unstripped
+            // module.
             let iface = stage.join(format!("{name}.interface.json"));
-            let _ = std::fs::remove_file(&iface);
-            let mut cmd = cargo_command(&cargo, &ws.root);
-            cmd.args(["test", "--lib", "--locked", "-p", &krate.package]);
-            feature_args(&mut cmd, &art.features);
-            cmd.arg("--target-dir")
-                .arg(stage.join("host"))
-                .args(["--", "__zeno_interface_file", "--exact"])
-                .env("ZENO_INTERFACE_OUT", &iface)
-                .env("ZENO_CODE_HASH", &code_hash)
-                .env_remove("CARGO_ENCODED_RUSTFLAGS");
-            let status = cmd
-                .status()
-                .map_err(|e| diag("Z0209", format!("cannot run cargo test: {e}")))?;
-            if !status.success() {
-                return Err(diag(
-                    "Z0209",
-                    format!("the interface test for `{name}` failed; its output is above"),
-                ));
-            }
-            if !iface.is_file() {
-                return Err(Diag::new(
-                    "Z0209",
-                    format!("the interface test did not run for `{name}`"),
-                    "put the #[contract] module at the crate root (src/lib.rs)",
-                ));
-            }
+            let interface = interface_of(name, &raw)?;
+            std::fs::write(&iface, interface.to_json(&code_hash))
+                .map_err(|e| io_err("write", &iface, e))?;
 
-            // 5. The hashes file and the committed copies.
+            // 5. The hashes file. The committed copies follow the last
+            // artifact.
             let hashes = stage.join(format!("{name}.hashes.json"));
-            std::fs::write(&hashes, hashes_json(&v)).map_err(|e| io_err("write", &hashes, e))?;
+            std::fs::write(&hashes, hashes_json(&v, &rustc, &exec_revision))
+                .map_err(|e| io_err("write", &hashes, e))?;
             let dest = krate.dir.join("artifacts");
-            std::fs::create_dir_all(&dest).map_err(|e| io_err("create", &dest, e))?;
-            for ext in ["wasm", "interface.json", "hashes.json"] {
-                let from = stage.join(format!("{name}.{ext}"));
-                let to = dest.join(format!("{name}.{ext}"));
-                std::fs::copy(&from, &to).map_err(|e| io_err("copy to", &to, e))?;
-            }
+            staged.push((dest.clone(), name));
             report.artifacts.push(ArtifactReport {
                 name: name.clone(),
                 wasm: rel(&ws.root, &dest.join(format!("{name}.wasm"))),
@@ -427,18 +528,92 @@ pub fn build(ws: &Workspace, exec: &Path, report: &mut Report) -> Result<(), Dia
             });
         }
     }
+    for (dest, name) in staged {
+        std::fs::create_dir_all(&dest).map_err(|e| io_err("create", &dest, e))?;
+        for ext in ["wasm", "interface.json", "hashes.json"] {
+            let from = stage.join(format!("{name}.{ext}"));
+            let to = dest.join(format!("{name}.{ext}"));
+            std::fs::copy(&from, &to).map_err(|e| io_err("copy to", &to, e))?;
+        }
+    }
     Ok(())
 }
 
-fn hashes_json(v: &Validated) -> String {
-    let mut s = format!(
-        "{{\"code_hash\":\"{}\",\"instrumented_code_hash\":\"{}\"",
-        v.code_hash, v.instrumented_code_hash
-    );
-    if let (Some(m), Some(h)) = (&v.metadata, &v.metadata_hash) {
-        s.push_str(&format!(",\"metadata\":\"{m}\",\"metadata_hash\":\"{h}\""));
+/// Step 4: the interface of artifact `name`, from the records in the
+/// unstripped module `raw`, checked.
+fn interface_of(name: &str, raw: &[u8]) -> Result<Interface, Diag> {
+    let section = strip::custom_section(raw, INTERFACE_SECTION).map_err(|e| {
+        diag(
+            "Z0209",
+            format!("cannot read the interface records of `{name}`: {e}"),
+        )
+    })?;
+    let no_records = || {
+        Diag::new(
+            "Z0209",
+            format!("the module of `{name}` carries no interface records"),
+            "put one #[contract] module in the crate",
+        )
+    };
+    if section.is_empty() {
+        return Err(no_records());
     }
-    s.push_str("}\n");
+    let interface = Interface::from_section(section.leak()).map_err(|e| {
+        diag(
+            "Z0209",
+            format!("the interface records of `{name}` do not decode: {e}"),
+        )
+    })?;
+    if interface.entries() == 0 {
+        return Err(no_records());
+    }
+    interface.check().map_err(|m| check_diag(&m))?;
+    Ok(interface)
+}
+
+/// The diag for a `check()` message "Zxxxx: message\nfix: text": that
+/// code when it is a Z01xx code with a catalogue section, else Z0209.
+fn check_diag(message: &str) -> Diag {
+    let (head, fix) = message.split_once("\nfix: ").unwrap_or((message, ""));
+    if let Some(code) = head.get(..5)
+        && let Some(text) = head.strip_prefix(&format!("{code}: "))
+        && let Some(section) = explain::section(code)
+        && code.starts_with("Z01")
+    {
+        return Diag::new(&section[3..8], text, fix);
+    }
+    diag("Z0209", message)
+}
+
+#[derive(serde::Serialize)]
+struct Hashes<'a> {
+    code_hash: &'a str,
+    instrumented_code_hash: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    metadata: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    metadata_hash: Option<&'a str>,
+    rustc: &'a str,
+    zeno_exec_revision: &'a str,
+}
+
+/// The hashes file: `Hashes` as compact JSON and a newline. Metadata
+/// is written only when both metadata members are present.
+fn hashes_json(v: &Validated, rustc: &str, zeno_exec_revision: &str) -> String {
+    let (metadata, metadata_hash) = match (&v.metadata, &v.metadata_hash) {
+        (Some(m), Some(h)) => (Some(m.as_str()), Some(h.as_str())),
+        _ => (None, None),
+    };
+    let hashes = Hashes {
+        code_hash: &v.code_hash,
+        instrumented_code_hash: &v.instrumented_code_hash,
+        metadata,
+        metadata_hash,
+        rustc,
+        zeno_exec_revision,
+    };
+    let mut s = serde_json::to_string(&hashes).expect("the hashes serialise");
+    s.push('\n');
     s
 }
 
@@ -472,7 +647,7 @@ fn check_in(
     report: &mut Report,
     copy: &Path,
 ) -> Result<(), Diag> {
-    copy_tree(&ws.root, copy, &ws.root.join("target"))?;
+    copy_workspace(&ws.root, copy)?;
     let copied = load_workspace(cargo, copy)?;
     build(&copied, exec, report)?;
     for krate in &copied.crates {
@@ -501,7 +676,42 @@ fn check_in(
     Ok(())
 }
 
-fn copy_tree(from: &Path, to: &Path, skip: &Path) -> Result<(), Diag> {
+/// Copies the workspace at `root` to `copy`, then checks every link of
+/// the copy against the copy's own canonical root, since a relative
+/// link that climbs past `/` resolves differently once it is moved
+/// deeper.
+fn copy_workspace(root: &Path, copy: &Path) -> Result<(), Diag> {
+    let canonical = std::fs::canonicalize(root).map_err(|e| io_err("resolve", root, e))?;
+    copy_tree(root, copy, &root.join("target"), &canonical)?;
+    let copy_root = std::fs::canonicalize(copy).map_err(|e| io_err("resolve", copy, e))?;
+    check_copied_links(copy, &copy_root).map_err(|mut d| {
+        d.message = d
+            .message
+            .replacen(&copy.display().to_string(), &root.display().to_string(), 1);
+        d
+    })
+}
+
+fn check_copied_links(dir: &Path, copy_root: &Path) -> Result<(), Diag> {
+    for entry in std::fs::read_dir(dir).map_err(|e| io_err("read", dir, e))? {
+        let entry = entry.map_err(|e| io_err("read", dir, e))?;
+        let path = entry.path();
+        let kind = entry.file_type().map_err(|e| io_err("stat", &path, e))?;
+        if kind.is_symlink() {
+            check_link(&path, copy_root)?;
+        } else if kind.is_dir() {
+            check_copied_links(&path, copy_root)?;
+        }
+    }
+    Ok(())
+}
+
+/// Copies `from` to `to` without `skip` and `.git`. `root` is the
+/// canonical workspace root the copy starts from: a symbolic link that
+/// is absolute, does not resolve or resolves outside it is refused, so
+/// the build in the copy cannot write through a link into the files it
+/// compares.
+fn copy_tree(from: &Path, to: &Path, skip: &Path, root: &Path) -> Result<(), Diag> {
     std::fs::create_dir_all(to).map_err(|e| io_err("create", to, e))?;
     for entry in std::fs::read_dir(from).map_err(|e| io_err("read", from, e))? {
         let entry = entry.map_err(|e| io_err("read", from, e))?;
@@ -511,13 +721,36 @@ fn copy_tree(from: &Path, to: &Path, skip: &Path) -> Result<(), Diag> {
         }
         let dest = to.join(entry.file_name());
         let kind = entry.file_type().map_err(|e| io_err("stat", &path, e))?;
+        if kind.is_symlink() {
+            check_link(&path, root)?;
+        }
         if kind.is_dir() {
-            copy_tree(&path, &dest, skip)?;
+            copy_tree(&path, &dest, skip, root)?;
         } else if kind.is_symlink() {
             copy_symlink(&path, &dest)?;
         } else {
             std::fs::copy(&path, &dest).map_err(|e| io_err("copy", &path, e))?;
         }
+    }
+    Ok(())
+}
+
+/// Refuses the symbolic link at `path` unless it is relative and
+/// resolves to a path under `root`.
+fn check_link(path: &Path, root: &Path) -> Result<(), Diag> {
+    let link = std::fs::read_link(path).map_err(|e| io_err("read", path, e))?;
+    let refuse = |what: String| diag("Z0214", format!("{} {what}", path.display()));
+    if link.is_absolute() {
+        return Err(refuse("is an absolute link".into()));
+    }
+    let Ok(target) = std::fs::canonicalize(path) else {
+        return Err(refuse("does not resolve".into()));
+    };
+    if !target.starts_with(root) {
+        return Err(refuse(format!(
+            "resolves to {}, outside the workspace",
+            target.display()
+        )));
     }
     Ok(())
 }
@@ -630,5 +863,371 @@ mod tests {
                 "{t}"
             );
         }
+    }
+
+    /// A fresh private directory under the system temporary directory.
+    fn scratch(tag: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("cargo-zeno-{tag}-{}-{nanos}", std::process::id()));
+        create_private_dir(&dir).unwrap();
+        dir
+    }
+
+    fn write(path: &Path, text: &str) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+
+    #[test]
+    fn config_profiles_are_refused_in_every_layer() {
+        let t = scratch("cfg-layers");
+        let home = t.join("home");
+        let dir = t.join("a/b");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&dir).unwrap();
+        let release = "[profile.release]\nopt-level = 3\n";
+        let cases = [
+            (dir.join(".cargo/config.toml"), release),
+            (t.join("a/.cargo/config.toml"), release),
+            (dir.join(".cargo/config"), release),
+            (home.join("config.toml"), release),
+            (home.join("config"), release),
+            (
+                dir.join(".cargo/config.toml"),
+                "[profile.release.package.foo]\nopt-level = 3\n",
+            ),
+            (dir.join(".cargo/config.toml"), "include = \"other.toml\"\n"),
+        ];
+        for (path, text) in cases {
+            write(&path, text);
+            let e = check_config_profiles(&dir, Some(&home)).unwrap_err();
+            assert_eq!(e.code, "Z0203", "{}", path.display());
+            assert!(e.message.contains(&path.display().to_string()), "{e:?}");
+            std::fs::remove_file(&path).unwrap();
+        }
+        std::fs::remove_dir_all(&t).unwrap();
+    }
+
+    #[test]
+    fn other_config_tables_pass() {
+        let t = scratch("cfg-other");
+        let dir = t.join("a");
+        write(
+            &dir.join(".cargo/config.toml"),
+            "[profile.dev]\nopt-level = 1\n[alias]\nzeno = \"run\"\n",
+        );
+        assert!(check_config_profiles(&dir, None).is_ok());
+        assert!(check_config_profiles(&dir, Some(&t.join("home"))).is_ok());
+        write(&dir.join(".cargo/config.toml"), "[profile\n");
+        let e = check_config_profiles(&dir, None).unwrap_err();
+        assert_eq!(e.code, "Z0209");
+        assert!(e.message.contains("config.toml"));
+        std::fs::remove_dir_all(&t).unwrap();
+    }
+
+    #[test]
+    fn cargo_home_prefers_cargo_home() {
+        let os = |s: &str| Some(OsString::from(s));
+        assert_eq!(cargo_home_from(os("/c"), os("/h")), Some("/c".into()));
+        assert_eq!(cargo_home_from(os(""), os("/h")), Some("/h/.cargo".into()));
+        assert_eq!(cargo_home_from(None, os("/h")), Some("/h/.cargo".into()));
+        assert_eq!(cargo_home_from(None, None), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn copy_tree_refuses_links_that_leave_the_root() {
+        use std::os::unix::fs::symlink;
+        let t = scratch("links");
+        let root = t.join("root");
+        let outside = t.join("outside");
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        write(&root.join("inside.txt"), "x");
+        symlink("inside.txt", root.join("ok")).unwrap();
+        let root = std::fs::canonicalize(&root).unwrap();
+        let skip = root.join("target");
+        let links = [
+            ("abs", outside.clone()),
+            ("abs-inside", root.join("inside.txt")),
+            ("up", PathBuf::from("../../outside")),
+            ("gone", PathBuf::from("missing")),
+        ];
+        for (name, target) in links {
+            let link = root.join("sub").join(name);
+            symlink(&target, &link).unwrap();
+            let e = copy_tree(&root, &t.join("copy"), &skip, &root).unwrap_err();
+            assert_eq!(e.code, "Z0214", "{name}");
+            assert!(e.message.starts_with(&link.display().to_string()), "{e:?}");
+            std::fs::remove_file(&link).unwrap();
+            std::fs::remove_dir_all(t.join("copy")).ok();
+        }
+        assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0);
+        std::fs::remove_dir_all(&t).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn copy_tree_keeps_links_inside_the_root() {
+        use std::os::unix::fs::symlink;
+        let t = scratch("links-in");
+        let root = t.join("root");
+        std::fs::create_dir_all(&root).unwrap();
+        write(&root.join("inside.txt"), "x");
+        symlink("inside.txt", root.join("ok")).unwrap();
+        let root = std::fs::canonicalize(&root).unwrap();
+        copy_tree(&root, &t.join("copy"), &root.join("target"), &root).unwrap();
+        assert_eq!(
+            std::fs::read_link(t.join("copy/ok")).unwrap(),
+            PathBuf::from("inside.txt")
+        );
+        std::fs::remove_dir_all(&t).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_that_climbs_past_the_root_and_returns_is_refused() {
+        use std::os::unix::fs::symlink;
+        let t = scratch("links-clamp");
+        let root = t.join("root");
+        std::fs::create_dir_all(root.join("real")).unwrap();
+        let root = std::fs::canonicalize(&root).unwrap();
+        let down = root.to_string_lossy().trim_start_matches('/').to_string();
+        let text = format!("{}{down}/real", "../".repeat(40));
+        symlink(&text, root.join("art")).unwrap();
+        let copy = t.join("deep/er/copy");
+        let e = copy_workspace(&root, &copy).unwrap_err();
+        assert_eq!(e.code, "Z0214");
+        assert!(
+            e.message
+                .starts_with(&root.join("art").display().to_string()),
+            "{e:?}"
+        );
+        std::fs::remove_dir_all(&t).unwrap();
+    }
+
+    /// A module of the 8-byte header and one custom section.
+    fn module_with_section(body: &[u8]) -> Vec<u8> {
+        let mut payload = vec![INTERFACE_SECTION.len() as u8];
+        payload.extend_from_slice(INTERFACE_SECTION.as_bytes());
+        payload.extend_from_slice(body);
+        let mut module = vec![0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0];
+        assert!(payload.len() < 0x80);
+        module.push(payload.len() as u8);
+        module.extend(payload);
+        module
+    }
+
+    /// One record of `parts`, length prefix included.
+    fn record_of(parts: &[&[u8]]) -> Vec<u8> {
+        let mut body = Vec::new();
+        for p in parts {
+            body.extend_from_slice(&(p.len() as u32).to_be_bytes());
+            body.extend_from_slice(p);
+        }
+        let mut out = (body.len() as u32).to_be_bytes().to_vec();
+        out.extend(body);
+        out
+    }
+
+    #[test]
+    fn rustc_version_reads_release_and_commit() {
+        let text = "rustc 1.99.1 (abc 2026-01-01)\nbinary: rustc\ncommit-hash: deadbeef\ncommit-date: 2026-01-01\nrelease: 1.99.1\n";
+        assert_eq!(
+            parse_rustc_version(text).as_deref(),
+            Some("1.99.1 deadbeef")
+        );
+        let no_commit = text.replace("commit-hash: deadbeef\n", "");
+        assert_eq!(parse_rustc_version(&no_commit), None);
+        let no_release = text.replace("release: 1.99.1\n", "");
+        assert_eq!(parse_rustc_version(&no_release), None);
+    }
+
+    #[test]
+    fn rustc_runs_in_the_workspace_root() {
+        let dir = Path::new("/some/workspace");
+        let cmd = rustc_command(dir);
+        assert_eq!(cmd.get_current_dir(), Some(dir));
+        assert_eq!(cmd.get_args().collect::<Vec<_>>(), ["-vV"]);
+    }
+
+    #[test]
+    fn a_modified_executor_is_named_in_its_revision() {
+        let mut v = zeno_exec::Version {
+            version: "devel".into(),
+            revision: "abc123".into(),
+            modified: false,
+        };
+        assert_eq!(exec_revision(&v), "abc123");
+        v.modified = true;
+        assert_eq!(exec_revision(&v), "abc123+modified");
+    }
+
+    fn validated(metadata: bool) -> Validated {
+        Validated {
+            code_hash: "c".repeat(64),
+            instrumented_code_hash: "i".repeat(64),
+            size: 1,
+            instrumented_size: 2,
+            initial_pages: 1,
+            metadata: metadata.then(|| "owner:abc".to_string()),
+            metadata_hash: metadata.then(|| "m".repeat(64)),
+        }
+    }
+
+    #[test]
+    fn hashes_json_is_exact() {
+        let c = "c".repeat(64);
+        let i = "i".repeat(64);
+        let m = "m".repeat(64);
+        assert_eq!(
+            hashes_json(&validated(true), "1.99.1 deadbeef", "abc123"),
+            format!(
+                "{{\"code_hash\":\"{c}\",\"instrumented_code_hash\":\"{i}\",\"metadata\":\"owner:abc\",\"metadata_hash\":\"{m}\",\"rustc\":\"1.99.1 deadbeef\",\"zeno_exec_revision\":\"abc123\"}}\n"
+            )
+        );
+        assert_eq!(
+            hashes_json(&validated(false), "1.99.1 deadbeef", "abc123"),
+            format!(
+                "{{\"code_hash\":\"{c}\",\"instrumented_code_hash\":\"{i}\",\"rustc\":\"1.99.1 deadbeef\",\"zeno_exec_revision\":\"abc123\"}}\n"
+            )
+        );
+    }
+
+    #[test]
+    fn cargo_steps_name_the_compiler() {
+        let cmd = cargo_command(Path::new("cargo"), Path::new("."));
+        let rustc = cmd.get_envs().find(|(k, _)| *k == "RUSTC");
+        assert_eq!(
+            rustc,
+            Some((
+                std::ffi::OsStr::new("RUSTC"),
+                Some(std::ffi::OsStr::new("rustc"))
+            ))
+        );
+    }
+
+    #[test]
+    fn interface_of_needs_entries() {
+        let bare = [0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
+        let e = interface_of("a", &bare).err().unwrap();
+        assert_eq!(e.code, "Z0209");
+        assert!(e.message.contains("carries no interface records"), "{e:?}");
+
+        let zero = record_of(&[&0u32.to_be_bytes(), b"n", &0u32.to_be_bytes()]);
+        let e = interface_of("a", &module_with_section(&zero))
+            .err()
+            .unwrap();
+        assert_eq!(e.code, "Z0209");
+        assert!(e.message.contains("carries no interface records"), "{e:?}");
+
+        let mut one = record_of(&[&0u32.to_be_bytes(), b"d", b"deposit"]);
+        one.extend(record_of(&[&1u32.to_be_bytes(), b"n", &1u32.to_be_bytes()]));
+        let i = interface_of("a", &module_with_section(&one)).unwrap();
+        assert_eq!(i.entries(), 1);
+    }
+
+    #[test]
+    fn interface_of_applies_the_interface_checks() {
+        let records = |namespace: u8| {
+            let mut r = record_of(&[
+                &0u32.to_be_bytes(),
+                b"i",
+                b"seen",
+                &[namespace],
+                b"u64",
+                &[0],
+            ]);
+            r.extend(record_of(&[&1u32.to_be_bytes(), b"n", &1u32.to_be_bytes()]));
+            r
+        };
+        assert!(interface_of("a", &module_with_section(&records(1))).is_ok());
+        let e = interface_of("a", &module_with_section(&records(0)))
+            .err()
+            .unwrap();
+        assert_eq!(e.code, "Z0116");
+        assert!(e.message.contains("namespace 0x00"), "{e:?}");
+    }
+
+    #[test]
+    fn check_messages_keep_their_code() {
+        let d =
+            check_diag("Z0108: duplicate selector 01020304 on method `a`\nfix: rename one method");
+        assert_eq!(d.code, "Z0108");
+        assert_eq!(d.message, "duplicate selector 01020304 on method `a`");
+        assert_eq!(d.fix, "rename one method");
+        for code in [
+            "Z0109", "Z0110", "Z0113", "Z0114", "Z0115", "Z0116", "Z0117", "Z0118", "Z0122",
+        ] {
+            assert_eq!(check_diag(&format!("{code}: x\nfix: y")).code, code);
+        }
+        assert_eq!(check_diag("something else").code, "Z0209");
+        let uncatalogued = format!("Z{}: x\nfix: y", 9999);
+        assert_eq!(check_diag(&uncatalogued).code, "Z0209");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn copy_workspace_refuses_every_link_shape_that_leaves_the_root() {
+        use std::os::unix::fs::symlink;
+        // (links as (path, text), whether the copy must be refused)
+        let cases: &[(&[(&str, &str)], bool)] = &[
+            (&[("a", "b"), ("b", "../outside")], true),
+            (&[("a", "b"), ("b", "real")], false),
+            (&[("x", "../outside/back")], true),
+            (&[("y", "real/../../outside")], true),
+            (&[("d", "../outside")], true),
+            (&[("sub/deep/d", "../../../outside")], true),
+            (&[("up", "..")], true),
+            (&[("l1", "l2"), ("l2", "l1")], true),
+            (&[("d2", "real"), ("z", "d2/../../outside")], true),
+            (&[("dd", "real"), ("self", ".")], false),
+        ];
+        for (i, (links, refused)) in cases.iter().enumerate() {
+            let t = scratch(&format!("links-shape-{i}"));
+            let root = t.join("root");
+            std::fs::create_dir_all(root.join("real")).unwrap();
+            std::fs::create_dir_all(root.join("sub/deep")).unwrap();
+            std::fs::create_dir_all(t.join("outside")).unwrap();
+            symlink("../root/real", t.join("outside/back")).unwrap();
+            let root = std::fs::canonicalize(&root).unwrap();
+            for (path, text) in *links {
+                symlink(text, root.join(path)).unwrap();
+            }
+            let copy = t.join("deep/er/copy");
+            let got = copy_workspace(&root, &copy);
+            if *refused {
+                let e = got.unwrap_err();
+                assert_eq!(e.code, "Z0214", "case {i}: {e:?}");
+            } else {
+                got.unwrap_or_else(|e| panic!("case {i}: {e:?}"));
+            }
+            assert_eq!(std::fs::read_dir(t.join("outside")).unwrap().count(), 1);
+            std::fs::remove_dir_all(&t).unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_nested_link_that_climbs_past_the_root_and_returns_is_refused() {
+        use std::os::unix::fs::symlink;
+        let t = scratch("links-clamp-deep");
+        let root = t.join("root");
+        std::fs::create_dir_all(root.join("real")).unwrap();
+        std::fs::create_dir_all(root.join("sub/deep")).unwrap();
+        let root = std::fs::canonicalize(&root).unwrap();
+        let down = root.to_string_lossy().trim_start_matches('/').to_string();
+        let text = format!("{}{down}/real", "../".repeat(40));
+        let link = root.join("sub/deep/art");
+        symlink(&text, &link).unwrap();
+        let copy = t.join("deep/er/copy");
+        let e = copy_workspace(&root, &copy).unwrap_err();
+        assert_eq!(e.code, "Z0214");
+        assert!(e.message.starts_with(&link.display().to_string()), "{e:?}");
+        std::fs::remove_dir_all(&t).unwrap();
     }
 }

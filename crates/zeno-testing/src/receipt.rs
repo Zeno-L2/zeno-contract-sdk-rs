@@ -323,4 +323,10 @@ mod tests {
     fn assert_abort_accepts_a_bare_revert() {
         receipt(Status::Revert, -1, &[]).assert_abort(-1);
     }
+
+    #[test]
+    #[should_panic(expected = "does not decode")]
+    fn decode_return_refuses_trailing_bytes() {
+        receipt(Status::Success, 0, &[0, 0, 0, 0, 0, 0, 0, 2, 0]).decode_return::<u64>();
+    }
 }

@@ -5,7 +5,7 @@ use proc_macro2::{Span, TokenStream};
 use quote::{quote, quote_spanned};
 use sha3::{Digest, Sha3_256};
 use syn::visit_mut::{self, VisitMut};
-use syn::{AttrStyle, Ident, Lifetime, Type, TypeReference};
+use syn::{AttrStyle, Attribute, Ident, Lifetime, Type, TypeReference};
 
 /// Rewrites every lifetime in a type to `'static`.
 struct Static;
@@ -34,13 +34,6 @@ fn statik(ty: &Type) -> Type {
 /// it.
 fn local(name: &str) -> Ident {
     Ident::new(&format!("__zeno_{name}"), Span::mixed_site())
-}
-
-fn opt_str(s: &Option<String>) -> TokenStream {
-    match s {
-        Some(s) => quote!(::core::option::Option::Some(#s)),
-        None => quote!(::core::option::Option::None),
-    }
 }
 
 fn topic(name: &str) -> Vec<u8> {
@@ -278,112 +271,195 @@ fn run_fn(model: &Model) -> TokenStream {
     }
 }
 
-fn field(name: &str, ty: TokenStream) -> TokenStream {
-    quote!(::zeno_contract::__private::Field { name: #name, ty: #ty })
-}
-
 fn zeno_type(ty: &Type) -> TokenStream {
     let ty = statik(ty);
     quote!(<#ty as ::zeno_contract::__private::Codec<'static>>::ZENO_TYPE)
 }
 
+/// The parts of one interface record, as `&[u8]` expressions.
+struct Record(Vec<TokenStream>);
+
+impl Record {
+    fn bytes(&mut self, b: &[u8]) {
+        let b = b.iter().map(|x| proc_macro2::Literal::u8_suffixed(*x));
+        self.0.push(quote!(&[#(#b),*]));
+    }
+
+    fn text(&mut self, t: &str) {
+        self.0.push(quote!(#t.as_bytes()));
+    }
+
+    fn flag(&mut self, f: bool) {
+        self.bytes(&[u8::from(f)]);
+    }
+
+    fn count(&mut self, n: usize) {
+        self.bytes(&(n as u32).to_be_bytes());
+    }
+
+    fn expr(&mut self, e: TokenStream) {
+        self.0.push(e);
+    }
+
+    fn ty(&mut self, ty: &Type) {
+        let t = zeno_type(ty);
+        self.expr(quote!(#t.as_bytes()));
+    }
+
+    fn doc(&mut self, doc: &Option<String>) {
+        self.flag(doc.is_some());
+        if let Some(d) = doc {
+            self.text(d);
+        }
+    }
+}
+
 fn interface_fn(model: &Model) -> TokenStream {
-    let iface = local("iface");
-    let mut stmts = Vec::new();
+    let mut entries: Vec<(&[Attribute], Record)> = Vec::new();
+    let new = |ordinal: usize, kind: u8| {
+        let mut r = Record(Vec::new());
+        r.bytes(&(ordinal as u32).to_be_bytes());
+        r.bytes(&[kind]);
+        r
+    };
+    let mut ordinal = 0;
     for m in &model.methods {
-        let cfgs = &m.cfgs;
-        let name = &m.name;
-        let selector = m.selector;
-        let payable = m.payable;
-        let readonly = !m.ctx_mut;
-        let inputs = m.args.iter().map(|(n, ty)| field(n, zeno_type(ty)));
-        let names = &m.returns;
+        let mut r = new(ordinal, b'm');
+        r.text(&m.name);
+        r.bytes(&m.selector);
+        r.flag(m.payable);
+        r.flag(!m.ctx_mut);
+        r.count(m.args.len());
+        for (n, ty) in &m.args {
+            r.text(n);
+            r.ty(ty);
+        }
         let ok = &m.ok;
-        let doc = opt_str(&m.doc);
-        stmts.push(quote! {
-            #(#cfgs)*
-            #iface.method(
-                #name,
-                [#(#selector),*],
-                #payable,
-                #readonly,
-                &[#(#inputs),*],
-                &[#(#names),*],
+        r.count(m.returns.len());
+        for (i, n) in m.returns.iter().enumerate() {
+            r.text(n);
+            r.expr(quote!(::zeno_contract::__private::type_at(
                 <#ok as ::zeno_contract::__private::Outputs>::TYPES,
-                #doc,
-            );
-        });
+                #i
+            )
+            .as_bytes()));
+        }
+        r.doc(&m.doc);
+        entries.push((&m.cfgs, r));
+        ordinal += 1;
     }
     if let Some(h) = &model.handler {
-        let cfgs = &h.cfgs;
-        let name = h.ident.to_string();
-        stmts.push(quote!(#(#cfgs)* #iface.on_deposit(#name);));
+        let mut r = new(ordinal, b'd');
+        r.text(&h.ident.to_string());
+        entries.push((&h.cfgs, r));
+        ordinal += 1;
     }
     for e in &model.events {
-        let cfgs = &e.cfgs;
+        let mut r = new(ordinal, b'e');
         let name = e.ident.to_string();
-        let topic = topic(&name);
-        let fields = e.fields.iter().map(|(n, ty, indexed)| {
-            let f = field(&n.to_string(), zeno_type(ty));
-            quote!((#f, #indexed))
-        });
-        let doc = opt_str(&e.doc);
-        stmts.push(quote! {
-            #(#cfgs)*
-            #iface.event(#name, [#(#topic),*], &[#(#fields),*], #doc);
-        });
+        r.text(&name);
+        r.bytes(&topic(&name));
+        r.count(e.fields.len());
+        for (n, ty, indexed) in &e.fields {
+            r.text(&n.to_string());
+            r.ty(ty);
+            r.flag(*indexed);
+        }
+        r.doc(&e.doc);
+        entries.push((&e.cfgs, r));
+        ordinal += 1;
     }
     if let Some(error) = &model.error {
         for v in &error.variants {
-            let cfgs = &v.cfgs;
-            let name = v.ident.to_string();
-            let code = v.code;
-            let fields = v
-                .fields
-                .iter()
-                .map(|(n, ty)| field(&n.to_string(), zeno_type(ty)));
-            let doc = &v.doc;
-            stmts.push(quote! {
-                #(#cfgs)*
-                #iface.error(#code, #name, &[#(#fields),*], #doc);
-            });
+            let mut r = new(ordinal, b'r');
+            r.bytes(&v.code.to_be_bytes());
+            r.text(&v.ident.to_string());
+            r.count(v.fields.len());
+            for (n, ty) in &v.fields {
+                r.text(&n.to_string());
+                r.ty(ty);
+            }
+            r.text(&v.doc);
+            entries.push((&v.cfgs, r));
+            ordinal += 1;
         }
     }
     for s in &model.storage {
-        let cfgs = &s.cfgs;
-        let name = &s.name;
-        let ns = proc_macro2::Literal::u8_suffixed(s.namespace);
-        let value = zeno_type(&s.value);
-        let doc = opt_str(&s.doc);
-        match &s.key {
-            None => stmts.push(quote!(#(#cfgs)* #iface.item(#name, #ns, #value, #doc);)),
-            Some(key) => {
-                let key = statik(key);
-                let fields = s.key_names.iter().enumerate().map(|(i, n)| {
-                    field(
-                        n,
-                        quote!(<#key as ::zeno_contract::__private::Key>::TYPES[#i]),
-                    )
-                });
-                stmts.push(quote! {
-                    #(#cfgs)*
-                    #iface.map(
-                        #name,
-                        #ns,
-                        &[#(#fields),*],
-                        <#key as ::zeno_contract::__private::Key>::ENCODED_LEN > 30,
-                        #value,
-                        #doc,
-                    );
-                });
+        let mut r = new(ordinal, if s.key.is_some() { b'k' } else { b'i' });
+        r.text(&s.name);
+        r.bytes(&[s.namespace]);
+        if let Some(key) = &s.key {
+            let key = statik(key);
+            r.count(s.key_names.len());
+            for (i, n) in s.key_names.iter().enumerate() {
+                r.text(n);
+                r.expr(quote!(::zeno_contract::__private::type_at(
+                    <#key as ::zeno_contract::__private::Key>::TYPES,
+                    #i
+                )
+                .as_bytes()));
             }
+            r.expr(
+                quote!(&[(<#key as ::zeno_contract::__private::Key>::ENCODED_LEN
+                > ::zeno_contract::__private::MAX_UNHASHED) as u8]),
+            );
         }
+        r.ty(&s.value);
+        r.doc(&s.doc);
+        entries.push((&s.cfgs, r));
+        ordinal += 1;
+    }
+
+    // The count record lists how many other records this build emits,
+    // so a section that lost records does not decode.
+    let count_name = local("record_count");
+    let n = local("n");
+    let counted: Vec<TokenStream> = entries
+        .iter()
+        .map(|(cfgs, _)| quote! { #(#cfgs)* let #n = #n + 1; })
+        .collect();
+    let count_const = quote! {
+        #[allow(non_upper_case_globals)]
+        const #count_name: [u8; 4] = {
+            let #n = 0u32;
+            #(#counted)*
+            #n.to_be_bytes()
+        };
+    };
+    let mut count = new(ordinal, b'n');
+    count.expr(quote!(&#count_name));
+    entries.push((&[], count));
+
+    let iface = local("iface");
+    let mut items = Vec::new();
+    let mut adds = Vec::new();
+    for (n, (cfgs, Record(parts))) in entries.into_iter().enumerate() {
+        let parts_name = local(&format!("parts_{n}"));
+        let record_name = local(&format!("record_{n}"));
+        items.push(quote! {
+            #(#cfgs)*
+            #[allow(non_upper_case_globals)]
+            const #parts_name: &[&[u8]] = &[#(#parts),*];
+            #(#cfgs)*
+            #[allow(non_upper_case_globals)]
+            #[cfg_attr(target_arch = "wasm32", unsafe(link_section = "zeno.interface.v1"))]
+            static #record_name: [u8; ::zeno_contract::__private::record_len(#parts_name)] =
+                ::zeno_contract::__private::record(#parts_name);
+        });
+        adds.push(quote! {
+            #(#cfgs)*
+            #iface
+                .add_record(&#record_name)
+                .expect("a generated interface record decodes");
+        });
     }
     quote! {
+        #count_const
+        #(#items)*
         #[cfg(not(target_arch = "wasm32"))]
         pub(super) fn __zeno_interface() -> ::zeno_contract::__private::Interface {
             let mut #iface = ::zeno_contract::__private::Interface::new();
-            #(#stmts)*
+            #(#adds)*
             #iface
         }
     }

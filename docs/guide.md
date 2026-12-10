@@ -10,7 +10,7 @@ cd demo
 cargo zeno test
 ```
 
-`--sdk-path` points the new crate at a checkout of this repository. Without it the crate depends on the published release tag. The name matches `[a-z][a-z0-9_]*` (error `Z0211` lists the other rules). The scaffold holds `Cargo.toml`, `src/lib.rs`, `src/tests.rs`, a `README.md`, and copies of `LICENSE` and `rust-toolchain.toml`.
+`--sdk-path` points the new crate at a checkout of this repository. Without it the crate depends on the published release tag. The name matches `[a-z][a-z0-9_]*` (error `Z0211` lists the other rules). The scaffold holds `Cargo.toml`, `src/lib.rs`, `src/tests.rs`, a `README.md`, a `.gitignore`, and copies of `LICENSE` and `rust-toolchain.toml`.
 
 ## The template module
 
@@ -21,7 +21,7 @@ cargo zeno test
 - `#[event] pub struct Raised` declares an event. The doc line is its description.
 - `#[method(returns(previous))] pub fn raise(ctx: &mut Ctx, value: u64) -> Result<u64, Error>` is a callable method. Its first parameter is the `Ctx`, the rest are the arguments the caller encodes, and `Ok` carries the named outputs.
 
-The `#[contract]` module must sit in `src/lib.rs`, because the interface step compiles that file (`Z0209` otherwise).
+A crate holds one `#[contract]` module. `cargo zeno build` reads the interface file from the module it compiles, so the file lists what the module dispatches (`Z0209` when the crate has none).
 
 ## Storage
 
@@ -77,7 +77,7 @@ Codes below zero belong to the SDK (`docs/api.md`). Your codes start at 1.
 
 ## Deposits
 
-Value arrives as a deposit attached to a call. `ctx.deposit()` returns it, or `None` when its amount is zero. The contract holds no balance of its own: it keeps a ledger in storage and sends value out with `ctx.withdraw`. The runtime does not stop a withdrawal above what the contract received.
+Value arrives as a deposit attached to a call. `ctx.deposit()` returns it, or `None` when its amount is zero. The runtime credits each claimed deposit to the contract's custody balance for that asset. The contract sends value out with `ctx.withdraw`, which debits that balance. A call whose withdrawals and burns of an asset exceed the custody balance ends in `RUNTIME_FAULT` with full rollback. The contract keeps its own ledger in storage, because the custody balance is not per user.
 
 - A method marked `#[method(payable)]` may claim the deposit. A plain `#[method]` claims nothing, so the runtime refunds an attached deposit in full.
 - `ctx.claim_deposit(amount)` claims `amount`. A claim above the deposit aborts -5. A second claim replaces the first.
@@ -118,7 +118,7 @@ A claimed deposit stays in the contract until a `ctx.withdraw` sends it out. The
 
 The recipient must be a user address: the first byte is `0x00` and the address is not all zero. `ctx.withdraw` aborts -9 on any other address. To return your own error code instead, test `to.is_user()` first, as the reference vault does with `InvalidRecipient`. Do that check before any state-dependent check, so the error does not depend on the ledger.
 
-The runtime does not limit a withdrawal to what the contract received. The contract's own ledger is the only guard, so before `ctx.withdraw`: reject a zero amount, check the recipient, load the caller's balance under `ctx.caller()` (never an account taken from the arguments), compute the remainder with `checked_sub` and return your error on `None`, then save the remainder or remove the leaf at zero.
+The custody balance bounds the contract as a whole, not each user, so the contract's own ledger is the only guard between users. Before `ctx.withdraw`: reject a zero amount, check the recipient, load the caller's balance under `ctx.caller()` (never an account taken from the arguments), compute the remainder with `checked_sub` and return your error on `None`, then save the remainder or remove the leaf at zero.
 
 The method below does exactly this against `CREDITS`.
 
@@ -155,7 +155,7 @@ The method below does exactly this against `CREDITS`.
 
 ## Build
 
-`cargo zeno build` compiles for `wasm32v1-none` with the link flags set, strips the module, validates it and writes `artifacts/<name>.wasm`, `<name>.interface.json` and `<name>.hashes.json`. Use it instead of `cargo build`. Commit the artifacts.
+`cargo zeno build` compiles for `wasm32v1-none` with the link flags set, strips the module, validates it and writes `artifacts/<name>.wasm`, `<name>.interface.json` and `<name>.hashes.json`. The hashes file also records the `rustc` release and commit and the `zeno-exec` revision that built the artifact. Use it instead of `cargo build`. Commit the artifacts.
 
 `[package.metadata.zeno]` in `Cargo.toml` lists the artifacts of the crate:
 
@@ -164,7 +164,7 @@ The method below does exactly this against `CREDITS`.
 artifacts = [{ name = "demo" }, { name = "demo-test", features = ["test-hook"] }]
 ```
 
-- `name`: the artifact name. It is required and unique in the workspace.
+- `name`: the artifact name, unique in the workspace. A `[package.metadata.zeno]` table without `artifacts` builds one artifact named after the package, with no features or metadata, as `tests/vault-shape/Cargo.toml` does.
 - `features`: the Cargo features of the build. A feature set gives one crate several artifacts, as `vault` and `vault-testhook` show in `examples/vault`. Each feature must exist in the crate's `[features]` table, for example `test-hook = []`, as `examples/vault/Cargo.toml` declares.
 - `metadata`: `"immutable"` or `"owner:<address>"`. `cargo zeno build` writes the matching deploy metadata to the hashes file.
 

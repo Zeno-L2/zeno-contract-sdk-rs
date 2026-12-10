@@ -4,7 +4,7 @@ Guidance for contract authors and agents working in this repository.
 
 ## 1. What this repository is
 
-A Rust SDK for Zeno WASM contracts: `no_std` modules with a three-import ABI, built by `cargo zeno`, tested against zeno-executor's runtime through `zeno-exec`.
+A Rust SDK for Zeno WASM contracts: `no_std` modules that import at most three host functions, built by `cargo zeno`, tested against zeno-executor's runtime through `zeno-exec`.
 
 - `crates/`: `zeno-contract` (runtime), `zeno-contract-macros` (`#[contract]` and friends), `zeno-testing` (test harness), `cargo-zeno` (the tool).
 - `examples/`: `counter` (smallest contract) and `vault` (the reference vault).
@@ -15,15 +15,15 @@ A Rust SDK for Zeno WASM contracts: `no_std` modules with a three-import ABI, bu
 
 ## 2. The model
 
-- A module has one export, `run(ptr, len) -> i64`, and exactly three imports: `env.storage_len`, `env.storage_read`, `env.abort`.
+- A module exports `memory` and one entry, `run(ptr, len) -> i64`. It may import only `env.storage_len`, `env.storage_read` and `env.abort`, each once. The SDK imports `env.storage_read` only when the contract reads storage, so the committed modules import `env.storage_read` and `env.abort`, and none imports `env.storage_len`.
 - A call performs no writes. The module returns its writes, events and withdrawals as effects, and the runtime applies them when the call succeeds.
 - `storage_read` sees the state from before the call. The SDK keeps an overlay, so a read sees the call's earlier writes.
-- Value arrives as a deposit and leaves as `ctx.withdraw`. There are no protocol balances and no transfers: the runtime does not limit `ctx.withdraw` to what the contract received, so the contract's ledger, debited with `checked_sub` before the withdrawal, is the only guard.
+- Value arrives as a deposit and leaves as `ctx.withdraw`. There are no user balances in the protocol and no transfers: the runtime keeps a custody balance per contract and asset, but not per user, so the contract's ledger, debited with `checked_sub` before the withdrawal, is the only guard between users.
 - There is no view entry point, so every method call is an input. Clients read state through the gateway `storage` view with the keys in the interface file.
 
 ## 3. Rules that make a module deployable
 
-1. `#![no_std]`, no `alloc`, built only by `cargo zeno build` (it sets the target, link flags and strip step). A plain host `cargo build` does not produce a deployable module.
+1. `#![no_std]`, built only by `cargo zeno build` (it sets the target, link flags and strip step). A plain host `cargo build` does not produce a deployable module. Avoid `alloc`: the SDK provides no allocator.
 2. No `f32` or `f64` anywhere, dependencies included: `Z0301`.
 3. No `extern` block and no dependency that adds an import: `Z0302`.
 4. No post-MVP instruction. The `wasm32v1-none` target guarantees this when you never bypass the build: `Z0303`.
@@ -36,7 +36,7 @@ A Rust SDK for Zeno WASM contracts: `no_std` modules with a three-import ABI, bu
 - `cargo zeno test [--json]`: builds, then runs the contract crates' tests against `zeno-exec`.
 - `cargo zeno explain <code>`: prints the cause and fix of an error code.
 
-One contract per crate. The `#[contract]` module sits in `src/lib.rs`, because the interface step needs it (`Z0209`). Several artifacts of one crate come from feature sets in `[package.metadata.zeno]`, as the reference vault's `vault-testhook` shows.
+One contract per crate. `cargo zeno build` reads the interface file from the compiled module (`Z0209` when the module carries none). Several artifacts of one crate come from feature sets in `[package.metadata.zeno]`, as the reference vault's `vault-testhook` shows.
 
 ## 5. API
 
@@ -52,13 +52,13 @@ One contract per crate. The `#[contract]` module sits in `src/lib.rs`, because t
 | `ctx.deposit()` | the attached deposit, `None` when zero |
 | `ctx.claim_deposit(n)` | claims `n` of the deposit; above the claimable amount aborts -5 |
 | `ctx.emit(event)` | records an event |
-| `ctx.withdraw(to, asset, n)` | registers a withdrawal to a user address; no balance bounds it, so debit the caller's ledger first |
+| `ctx.withdraw(to, asset, n)` | registers a withdrawal to a user address; the contract's custody balance bounds it (`RUNTIME_FAULT` above it), and only the caller's ledger guards between users, so debit it first |
 | `Item`, `Map` | `may_load`, `save`, `remove` |
-| Types (interface type) | integers and `bool` (same name), `U256` (`u256`), `Hash32`/`Caller`/`ContractId`/`CodeHash` (`hash`), `AssetId` (`bytes32`), `L1Address` (`l1Address`), `[u8; N]` with N 1 to 32 (`bytesN`); arguments also take `&[u8]` (`bytes`) and `&str` (`string`) |
+| Types (interface type) | integers and `bool` (same name), `U256` (`u256`), `Hash32`/`Caller`/`ContractId`/`CodeHash` (`hash`), `AssetId` (`assetId`), `L1Address` (`l1Address`), `[u8; N]` with N 1 to 32 (`bytesN`); arguments also take `&[u8]` (`bytes`) and `&str` (`string`) |
 
 `docs/api.md` has the full tables.
 
-`ctx.withdraw` is unbounded: nothing compares a withdrawal with what the contract received. Before it, reject a zero amount, check the recipient, debit the caller's ledger keyed by `ctx.caller()` with `checked_sub`, and remove the leaf at zero:
+The runtime credits a claimed deposit to the contract's custody balance and debits it by each withdrawal and burn. A call whose withdrawals and burns of an asset exceed that balance ends in `RUNTIME_FAULT` with full rollback. The balance is per contract, not per user, so the ledger is the only guard between users. Before `ctx.withdraw`, reject a zero amount, check the recipient, debit the caller's ledger keyed by `ctx.caller()` with `checked_sub`, and remove the leaf at zero:
 
 ```rust
 if amount.is_zero() {
@@ -127,7 +127,9 @@ Run these before every commit, from the repository root:
 ```bash
 cargo fmt --all --check
 cargo clippy --locked --workspace --all-targets -- -D warnings
-cargo test --locked --workspace --exclude counter --exclude vault
+cargo test --locked --workspace --exclude counter --exclude vault --exclude probe
+cargo test --locked -p counter -p vault --lib interface_golden
+cargo test --locked -p counter -p vault --features counter/v2,vault/test-hook --lib interface_golden
 cargo zeno build --check
 cargo zeno test
 ```
@@ -140,14 +142,17 @@ cargo zeno build
 ZENO_REQUIRE_WASM_TESTS=1 \
 ZENO_EXEC="${ZENO_EXEC:-$HOME/.cache/zeno/zeno-exec/$(sed -n 's/^version = "\(.*\)"$/\1/p' crates/cargo-zeno/zeno-exec.pin)/zeno-exec}" \
 ZENO_SESSION_DIR="$WS/target/zeno" \
-ZENO_LAYOUT_WASM="$WS/target/zeno/counter.wasm $WS/target/zeno/counter-v2.wasm $WS/target/zeno/vault-shape.wasm $WS/target/zeno/vault.wasm $WS/target/zeno/vault-testhook.wasm" \
-  cargo test --locked --workspace --exclude counter --exclude vault
+ZENO_LAYOUT_WASM="$WS/target/zeno/counter.wasm $WS/target/zeno/counter-v2.wasm $WS/target/zeno/vault-shape.wasm $WS/target/zeno/vault.wasm $WS/target/zeno/vault-testhook.wasm $WS/target/zeno/probe.wasm" \
+  cargo test --locked --workspace --exclude counter --exclude vault --exclude probe
 cargo zeno test
 ```
 
 - `cargo zeno build` regenerates `artifacts/`. Commit them. Never hand-edit an artifact.
 - Never export `RUSTFLAGS`: it breaks host test builds.
 - A new contract crate joins the `--exclude` lists in `README.md` and `.github/workflows/ci.yml`.
+- `cargo zeno test` rebuilds and rewrites `artifacts/` from the working tree. Run it on a clean tree, and restore with `git checkout -- examples/*/artifacts tests/*/artifacts` after any run on edited sources.
+- `fuzz/` is its own workspace, outside every `--workspace` command, and `zeno-contract`'s `fuzzing` feature exists only for it. After changing `fuzz/`, `effects.rs`, `codec.rs`, `parse.rs` or `expand.rs`, run `cargo fmt --manifest-path fuzz/Cargo.toml --check`, `cargo clippy --locked --manifest-path fuzz/Cargo.toml --all-targets -- -D warnings`, and each target as README "Tests" shows. After changing the root `Cargo.toml` (a `[workspace.package]` version bump included), `crates/zeno-contract/Cargo.toml` or `crates/zeno-contract-macros/Cargo.toml`, refresh the fuzz lockfile with `cargo update --manifest-path fuzz/Cargo.toml -p zeno-contract -p zeno-contract-macros` and commit it.
+- `fuzz/corpus/macro_expand/seed-*` are the only tracked corpus files and encode `Input::Built` bytes (see the target's module doc). When `Input`, `Entry::from_byte`, `NAMES`, `NAMESPACES` or the `arbitrary` version in `fuzz/Cargo.lock` changes, rebuild them: a stale seed still passes and stops reaching its rule.
 
 ## 11. Links
 

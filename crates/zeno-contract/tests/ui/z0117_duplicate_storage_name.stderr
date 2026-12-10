@@ -1,0 +1,6 @@
+error: Z0117: storage name `balances` is used by an earlier entry
+       fix: give each entry its own name
+  --> tests/ui/z0117_duplicate_storage_name.rs:13:11
+   |
+13 |     const Balances: Item<u64> = Item::new();
+   |           ^^^^^^^^

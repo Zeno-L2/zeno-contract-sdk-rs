@@ -125,12 +125,33 @@ mod vault {
     }
 
     /// Credits and claims part of the attached deposit; the runtime
-    /// refunds the rest. Test builds only.
+    /// refunds the rest. A call with no deposit or a zero claim changes
+    /// nothing. Test builds only.
     #[cfg(feature = "test-hook")]
     #[method(payable)]
     pub fn claim_partial(ctx: &mut Ctx, claim: U256) -> Result<(), VaultError> {
-        let asset = ctx.deposit().map_or(AssetId::default(), |d| d.asset);
-        credit(ctx, asset, claim)
+        let Some(attached) = ctx.deposit() else {
+            return Ok(());
+        };
+        if claim.is_zero() {
+            return Ok(());
+        }
+        credit(ctx, attached.asset, claim)
+    }
+}
+
+#[cfg(test)]
+mod interface_golden {
+    const ZERO_HASH: &str = "0000000000000000000000000000000000000000000000000000000000000000";
+
+    #[cfg(not(feature = "test-hook"))]
+    const GOLDEN: &str = include_str!("../golden/vault.interface.json");
+    #[cfg(feature = "test-hook")]
+    const GOLDEN: &str = include_str!("../golden/vault-testhook.interface.json");
+
+    #[test]
+    fn interface_text_matches_the_golden_file() {
+        assert_eq!(super::vault::__zeno_interface().to_json(ZERO_HASH), GOLDEN);
     }
 }
 

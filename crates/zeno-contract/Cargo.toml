@@ -9,6 +9,10 @@ repository.workspace = true
 [lib]
 doctest = false
 
+# Exposes the effects encoder to fuzz/. Not part of the API.
+[features]
+fuzzing = []
+
 [dependencies]
 zeno-contract-macros = { path = "../zeno-contract-macros", version = "=0.1.0" }
 sha3 = { version = "=0.10.8", default-features = false }

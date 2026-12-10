@@ -177,6 +177,11 @@ struct Interface {
     methods: Vec<(String, [u8; 4])>,
 }
 
+/// The plasma limit of each call and deposit until `set_plasma_limit`
+/// changes it: the Phase 1 WASM domain's max_input_gas, the most one
+/// input may use on chain.
+pub const DEFAULT_PLASMA_LIMIT: u64 = 100_000_000;
+
 pub struct TestDomain {
     child: Child,
     stdin: Option<ChildStdin>,
@@ -185,6 +190,9 @@ pub struct TestDomain {
     stderr: Option<std::thread::JoinHandle<Vec<String>>>,
     dir: PathBuf,
     interfaces: HashMap<[u8; 32], Interface>,
+    /// The `name`, `code_hash` pairs `cargo zeno test` built this run.
+    fresh: Vec<(String, String)>,
+    plasma_limit: u64,
 }
 
 impl Default for TestDomain {
@@ -204,13 +212,13 @@ impl TestDomain {
     }
 
     fn start(fresh: Option<String>, exec: Option<String>, dir: Option<String>) -> TestDomain {
-        if fresh.as_deref() != Some("1") {
+        let Some(fresh) = fresh.as_deref().and_then(parse_fresh) else {
             fail(
                 "Z0402",
-                "the contract artifacts may be stale; this test was not started by `cargo zeno test`"
+                "the contract artifacts may be stale: ZENO_FRESH must list `name=code_hash` pairs, which only `cargo zeno test` sets"
                     .into(),
             );
-        }
+        };
         let Some(exec) = exec.filter(|e| !e.is_empty()) else {
             fail("Z0401", "ZENO_EXEC is not set".into());
         };
@@ -242,7 +250,25 @@ impl TestDomain {
             stderr,
             dir: PathBuf::from(dir.unwrap_or_else(|| ".".into())),
             interfaces: HashMap::new(),
+            fresh,
+            plasma_limit: DEFAULT_PLASMA_LIMIT,
         }
+    }
+
+    /// Sets the plasma limit of every later call and deposit.
+    pub fn set_plasma_limit(&mut self, limit: u64) {
+        self.plasma_limit = limit;
+    }
+
+    /// Sets the withdrawal cap of `asset` for the rest of the session.
+    /// Every asset starts at 2^256 - 1, the cap Settlement writes on an
+    /// asset's first deposit.
+    pub fn set_withdrawal_cap(&mut self, asset: AssetId, amount: U256) {
+        self.send(json!({
+            "op": "setWithdrawalCap",
+            "asset": hex(&asset.to_bytes()),
+            "amount": decimal(amount),
+        }));
     }
 
     /// The account with address 0x00 followed by 19 bytes of `n`.
@@ -254,14 +280,16 @@ impl TestDomain {
         }
     }
 
-    /// Deploys `artifact` with `from` as its owner.
+    /// Deploys `artifact` with the policy and owner of its
+    /// `.hashes.json` metadata when it has any, else with `from` as its
+    /// owner.
     pub fn deploy(&mut self, artifact: &str, from: &Account) -> Contract {
-        self.deploy_with(artifact, from, owner_metadata(from))
+        self.deploy_with(artifact, from, None)
     }
 
     /// Deploys `artifact` as immutable.
     pub fn deploy_immutable(&mut self, artifact: &str, from: &Account) -> Contract {
-        self.deploy_with(artifact, from, json!("immutable"))
+        self.deploy_with(artifact, from, Some(json!("immutable")))
     }
 
     /// A handle for a contract id. It registers no interface, so `call`
@@ -307,6 +335,7 @@ impl TestDomain {
             "sender": address_hex(from),
             "contractId": hex(&c.id.to_bytes()),
             "payload": hex(payload),
+            "plasmaLimit": self.plasma_limit,
         });
         if let Some((asset, amount)) = deposit {
             cmd["deposit"] = json!({ "asset": hex(&asset.to_bytes()), "amount": decimal(amount) });
@@ -328,6 +357,7 @@ impl TestDomain {
             "contractId": hex(&c.id.to_bytes()),
             "asset": hex(&asset.to_bytes()),
             "amount": decimal(amount),
+            "plasmaLimit": self.plasma_limit,
         }));
         Receipt::from_json(&res["receipt"])
     }
@@ -335,7 +365,7 @@ impl TestDomain {
     /// Upgrades `c` to `artifact` with `from` as the owner. On success
     /// the contract's interface becomes the artifact's.
     pub fn upgrade(&mut self, c: &Contract, from: &Account, artifact: &str) -> Receipt {
-        let (module, interface) = self.artifact(artifact);
+        let (module, interface, _) = self.artifact(artifact);
         let res = self.send(json!({
             "op": "upgrade",
             "sender": address_hex(from),
@@ -393,8 +423,11 @@ impl TestDomain {
         })
     }
 
-    fn deploy_with(&mut self, artifact: &str, from: &Account, metadata: Value) -> Contract {
-        let (module, interface) = self.artifact(artifact);
+    fn deploy_with(&mut self, artifact: &str, from: &Account, metadata: Option<Value>) -> Contract {
+        let (module, interface, from_artifact) = self.artifact(artifact);
+        let metadata = metadata
+            .or(from_artifact)
+            .unwrap_or_else(|| owner_metadata(from));
         let res = self.send(json!({
             "op": "deploy",
             "sender": address_hex(from),
@@ -422,18 +455,68 @@ impl TestDomain {
         }
     }
 
-    /// Reads an artifact's module and interface from the crate's
-    /// `artifacts` directory.
-    fn artifact(&self, name: &str) -> (Vec<u8>, Interface) {
+    /// Reads an artifact's module, interface and metadata from the
+    /// crate's `artifacts` directory. The artifact must be one this run
+    /// built, and each of its three files must carry the listed code
+    /// hash.
+    fn artifact(&self, name: &str) -> (Vec<u8>, Interface, Option<Value>) {
+        let Some((_, want)) = self.fresh.iter().find(|(n, _)| n == name) else {
+            let built: Vec<&str> = self.fresh.iter().map(|(n, _)| n.as_str()).collect();
+            fail(
+                "Z0405",
+                format!(
+                    "artifact `{name}` was not built by this run; it built {}",
+                    built.join(", ")
+                ),
+            );
+        };
         let read = |ext: &str| {
             let path = self.dir.join("artifacts").join(format!("{name}.{ext}"));
-            std::fs::read(&path)
-                .unwrap_or_else(|e| fail("Z0405", format!("cannot read {}: {e}", path.display())))
+            let bytes = std::fs::read(&path)
+                .unwrap_or_else(|e| fail("Z0405", format!("cannot read {}: {e}", path.display())));
+            (path, bytes)
         };
-        let module = read("wasm");
-        let doc = read("interface.json");
-        let v: Value = serde_json::from_slice(&doc)
-            .unwrap_or_else(|e| fail("Z0405", format!("{name}.interface.json is not JSON: {e}")));
+        let json = |ext: &str| {
+            let (path, bytes) = read(ext);
+            let v: Value = serde_json::from_slice(&bytes)
+                .unwrap_or_else(|e| fail("Z0405", format!("{name}.{ext} is not JSON: {e}")));
+            (path, v)
+        };
+        let mismatch = |path: &std::path::Path, got: &str| -> ! {
+            fail(
+                "Z0405",
+                format!(
+                    "{} carries code hash {got}, but this run built {want}",
+                    path.display()
+                ),
+            )
+        };
+        let (wasm_path, module) = read("wasm");
+        let wasm_hash = hex(&sha3_256(&[&module]));
+        if wasm_hash != *want {
+            mismatch(&wasm_path, &wasm_hash);
+        }
+        let (iface_path, v) = json("interface.json");
+        let got = v["code_hash"].as_str().unwrap_or("");
+        if got != want {
+            mismatch(&iface_path, got);
+        }
+        let (hashes_path, hashes) = json("hashes.json");
+        let got = hashes["code_hash"].as_str().unwrap_or("");
+        if got != want {
+            mismatch(&hashes_path, got);
+        }
+        let metadata = hashes["metadata"].as_str().map(|m| {
+            deploy_metadata(m).unwrap_or_else(|| {
+                fail(
+                    "Z0405",
+                    format!(
+                        "{} holds metadata `{m}`, which is not a valid deploy policy",
+                        hashes_path.display()
+                    ),
+                )
+            })
+        });
         let methods = v["methods"]
             .as_array()
             .map(|list| {
@@ -446,7 +529,7 @@ impl TestDomain {
                     .collect()
             })
             .unwrap_or_default();
-        (module, Interface { methods })
+        (module, Interface { methods }, metadata)
     }
 
     /// The selector of `method` followed by the encoded arguments.
@@ -538,6 +621,42 @@ impl Drop for TestDomain {
     }
 }
 
+/// The artifact names and code hashes of `ZENO_FRESH`; `None` unless
+/// the value is one or more `name=hash` pairs joined by `,`, each hash
+/// 64 lowercase hex digits, no name twice.
+fn parse_fresh(value: &str) -> Option<Vec<(String, String)>> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    for pair in value.split(',') {
+        let (name, hash) = pair.split_once('=')?;
+        let lower_hex = |b: u8| b.is_ascii_digit() || (b'a'..=b'f').contains(&b);
+        if name.is_empty() || hash.len() != 64 || !hash.bytes().all(lower_hex) {
+            return None;
+        }
+        if out.iter().any(|(n, _)| n == name) {
+            return None;
+        }
+        out.push((name.to_string(), hash.to_string()));
+    }
+    Some(out)
+}
+
+/// The `zeno-exec run` metadata member for a `.hashes.json` metadata
+/// hex: 23 bytes, version 0x0001, then policy 0 with the zero owner ->
+/// "immutable", or policy 1 with a non-zero owner ->
+/// {"owner": <20-byte hex>}; anything else is `None`.
+fn deploy_metadata(hex_text: &str) -> Option<Value> {
+    let b = unhex(hex_text)?;
+    if b.len() != 23 || b[..2] != [0, 1] {
+        return None;
+    }
+    let zero_owner = b[3..].iter().all(|x| *x == 0);
+    match b[2] {
+        0 if zero_owner => Some(json!("immutable")),
+        1 if !zero_owner => Some(json!({ "owner": hex(&b[3..]) })),
+        _ => None,
+    }
+}
+
 fn address_hex(a: &Account) -> String {
     hex(&a.address.to_bytes())
 }
@@ -549,6 +668,8 @@ fn owner_metadata(a: &Account) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const ZEROS: &str = "0000000000000000000000000000000000000000000000000000000000000000";
 
     #[test]
     fn decimals_round_trip() {
@@ -607,8 +728,8 @@ mod tests {
 
     #[test]
     #[should_panic(expected = "Z0402")]
-    fn a_fresh_flag_other_than_one_is_refused() {
-        TestDomain::start(Some("0".into()), None, None);
+    fn a_fresh_flag_of_one_is_refused() {
+        TestDomain::start(Some("1".into()), None, None);
     }
 
     #[test]
@@ -641,7 +762,7 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel();
         let worker = std::thread::spawn(move || {
             let result = std::panic::catch_unwind(|| {
-                let mut d = TestDomain::start(Some("1".into()), Some(exec), None);
+                let mut d = TestDomain::start(Some(format!("new={ZEROS}")), Some(exec), None);
                 let c = d.contract_at(ContractId::new([0; 32]));
                 d.storage(&c, &[1]);
             });
@@ -678,5 +799,197 @@ mod tests {
         let mut a = [0xa1; 20];
         a[0] = 0;
         assert_eq!(unhex(&hex(&a)).unwrap(), a);
+    }
+
+    fn scratch(tag: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("zeno-testing-{tag}-{}-{nanos}", std::process::id()));
+        std::os::unix::fs::DirBuilderExt::mode(&mut std::fs::DirBuilder::new(), 0o700)
+            .create(&dir)
+            .unwrap();
+        dir
+    }
+
+    /// An executable script in `dir` with the given body.
+    fn script(dir: &std::path::Path, body: &str) -> String {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let path = dir.join("fake-zeno-exec");
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o700)
+            .open(&path)
+            .unwrap();
+        write!(f, "#!/bin/sh\n{body}").unwrap();
+        path.to_string_lossy().into_owned()
+    }
+
+    fn panic_message(f: impl FnOnce() + std::panic::UnwindSafe) -> String {
+        let payload = std::panic::catch_unwind(f).expect_err("the call must panic");
+        payload
+            .downcast_ref::<String>()
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn fresh_values_are_parsed_strictly() {
+        let a = "a".repeat(64);
+        let value = format!("one={ZEROS},two-2={a}");
+        let want = vec![
+            ("one".to_string(), ZEROS.to_string()),
+            ("two-2".to_string(), a.clone()),
+        ];
+        assert_eq!(parse_fresh(&value), Some(want));
+        let upper = "A".repeat(64);
+        for bad in [
+            String::new(),
+            "1".to_string(),
+            format!("x={upper}"),
+            format!("x={}", &a[..63]),
+            format!("x={a}0"),
+            format!("={a}"),
+            format!("x{a}"),
+            format!("x={a},x={a}"),
+            format!("x={a},"),
+        ] {
+            assert_eq!(parse_fresh(&bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn an_unlisted_artifact_is_refused() {
+        let dir = scratch("unlisted");
+        let artifacts = dir.join("artifacts");
+        std::fs::create_dir(&artifacts).unwrap();
+        for ext in ["wasm", "interface.json", "hashes.json"] {
+            std::fs::write(artifacts.join(format!("old.{ext}")), b"x").unwrap();
+        }
+        let exec = script(&dir, "cat > /dev/null\n");
+        let d = dir.to_string_lossy().into_owned();
+        let message = panic_message(move || {
+            let mut dom = TestDomain::start(Some(format!("new={ZEROS}")), Some(exec), Some(d));
+            let a = dom.account(1);
+            dom.deploy("old", &a);
+        });
+        assert!(message.starts_with("Z0405"), "{message}");
+        assert!(message.contains("new"), "{message}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_stale_artifact_file_is_refused() {
+        let hash = hex(&sha3_256(&[b"abc"]));
+        let other = "1".repeat(64);
+        let write = |dir: &std::path::Path, wasm: &[u8], iface: &str, hashes: &str| {
+            let artifacts = dir.join("artifacts");
+            std::fs::create_dir_all(&artifacts).unwrap();
+            std::fs::write(artifacts.join("a.wasm"), wasm).unwrap();
+            let doc = |h: &str| format!("{{\"code_hash\":\"{h}\",\"methods\":[]}}");
+            std::fs::write(artifacts.join("a.interface.json"), doc(iface)).unwrap();
+            std::fs::write(artifacts.join("a.hashes.json"), doc(hashes)).unwrap();
+        };
+        let cases = [
+            (
+                "a.interface.json",
+                b"abc".as_slice(),
+                other.as_str(),
+                hash.as_str(),
+            ),
+            (
+                "a.hashes.json",
+                b"abc".as_slice(),
+                hash.as_str(),
+                other.as_str(),
+            ),
+            ("a.wasm", b"abd".as_slice(), hash.as_str(), hash.as_str()),
+        ];
+        for (file, wasm, iface, hashes) in cases {
+            let dir = scratch("stale");
+            write(&dir, wasm, iface, hashes);
+            // An artifact that passes the checks reaches the child,
+            // which answers with an error, so a missing check fails the
+            // test instead of waiting on a reply.
+            let exec = script(
+                &dir,
+                "read line\necho '{\"ok\":false,\"error\":{\"kind\":\"bad_command\",\"message\":\"stop\"}}'\ncat > /dev/null\n",
+            );
+            let d = dir.to_string_lossy().into_owned();
+            let fresh = format!("a={hash}");
+            let message = panic_message(move || {
+                let mut dom = TestDomain::start(Some(fresh), Some(exec), Some(d));
+                let a = dom.account(1);
+                dom.deploy("a", &a);
+            });
+            assert!(message.starts_with("Z0405"), "{file}: {message}");
+            assert!(message.contains(file), "{file}: {message}");
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn calls_and_deposits_carry_the_plasma_limit() {
+        let dir = scratch("plasma");
+        let seen = dir.join("seen");
+        let exec = script(
+            &dir,
+            &format!(
+                "read line\necho \"$line\" > {}\necho '{{\"ok\":false,\"error\":{{\"kind\":\"bad_command\",\"message\":\"stop\"}}}}'\ncat > /dev/null\n",
+                seen.display()
+            ),
+        );
+        let fresh = format!("a={ZEROS}");
+        let (e, f) = (exec.clone(), fresh.clone());
+        let message = panic_message(move || {
+            let mut dom = TestDomain::start(Some(f), Some(e), None);
+            let a = dom.account(1);
+            let c = dom.contract_at(ContractId::new([1; 32]));
+            dom.deposit(&c, &a, AssetId::from_zts([1; 10]), U256::from(5u64));
+        });
+        assert!(message.starts_with("Z0406"), "{message}");
+        let line = std::fs::read_to_string(&seen).unwrap();
+        assert!(line.contains("\"plasmaLimit\":100000000"), "{line}");
+        std::fs::remove_file(&seen).unwrap();
+        let message = panic_message(move || {
+            let mut dom = TestDomain::start(Some(fresh), Some(exec), None);
+            dom.set_plasma_limit(7);
+            let a = dom.account(1);
+            let c = dom.contract_at(ContractId::new([1; 32]));
+            dom.call_raw(&c, &a, &[], None);
+        });
+        assert!(message.starts_with("Z0406"), "{message}");
+        let line = std::fs::read_to_string(&seen).unwrap();
+        assert!(line.contains("\"plasmaLimit\":7"), "{line}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn deploy_metadata_maps_the_policy() {
+        let owner = "11".repeat(20);
+        let zero = "00".repeat(20);
+        assert_eq!(
+            deploy_metadata(&format!("000100{zero}")),
+            Some(json!("immutable"))
+        );
+        assert_eq!(
+            deploy_metadata(&format!("000101{owner}")),
+            Some(json!({ "owner": owner }))
+        );
+        for bad in [
+            format!("000100{}", &zero[..38]),
+            format!("000100{zero}00"),
+            format!("000200{zero}"),
+            format!("000102{owner}"),
+            format!("000100{owner}"),
+            format!("000101{zero}"),
+            "zz".to_string(),
+        ] {
+            assert_eq!(deploy_metadata(&bad), None, "{bad}");
+        }
     }
 }

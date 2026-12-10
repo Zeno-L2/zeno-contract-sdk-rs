@@ -82,10 +82,10 @@ Fix: use a named-field struct with a unique name.
 Cause: `#[storage]` has no namespace, or the namespace is not an integer literal in 0x01..=0xff.
 Fix: use a literal from `0x01` to `0xff`.
 
-## Z0117 duplicate storage namespace
+## Z0117 duplicate storage namespace or name
 
-Cause: two storage entries share a namespace.
-Fix: give each entry its own namespace.
+Cause: two storage entries share a namespace, or two storage constants share a lower-cased name.
+Fix: give each entry its own namespace and name.
 
 ## Z0118 key names do not match the key
 
@@ -94,7 +94,7 @@ Fix: name one key field per tuple element.
 
 ## Z0119 storage handle outside a contract module
 
-Cause: an `Item` or `Map` constant has no `#[storage]` attribute, or `Item::new()` or `Map::new()` runs outside a `#[contract]` module.
+Cause: an `Item` or `Map` constant has no `#[storage]` attribute, or `Item::new()` or `Map::new()` is evaluated in a `const` or `static` initializer outside a `#[contract]` module. Called at run time, `new()` compiles and aborts -8.
 Fix: add `#[storage(0xNN)]` inside a `#[contract]` module.
 
 ## Z0120 invalid storage declaration
@@ -115,17 +115,17 @@ Fix: use u8..u128, i8..i128, bool, U256, [u8; N] with N in 1..=32, Hash32, Calle
 ## Z0201 zeno-exec not found
 
 Cause: every way of finding `zeno-exec` failed or was skipped: the `ZENO_EXEC` variable, the cache, the pinned download and the sibling checkout.
-Fix: set `ZENO_EXEC` to a zeno-exec binary, or publish and pin a release (https://github.com/Zeno-L2/zeno-executor/releases/download/zeno-exec-v<version>/zeno-exec-<platform>), or check out zeno-executor beside the workspace (../zeno-executor).
+Fix: set `ZENO_EXEC` to a zeno-exec binary, or publish and pin a release (https://github.com/Zeno-L2/zeno-executor/releases/download/zeno-exec-v<version>/zeno-exec-<platform>), or set `ZENO_EXEC_SIBLING=1` to build `../zeno-executor` beside the workspace.
 
 ## Z0202 zeno-exec checksum mismatch
 
-Cause: a cached or downloaded `zeno-exec` does not match the pinned SHA-256.
-Fix: the file was deleted; run the command again, and report a mismatch that persists.
+Cause: a cached or downloaded `zeno-exec` does not match the pinned SHA-256. Under `build --check`, also a `zeno-exec` from `ZENO_EXEC` or a sibling build whose SHA-256 differs from this platform's pinned sum.
+Fix: the file was deleted; run the command again, and report a mismatch that persists. Under `build --check`, unset `ZENO_EXEC` or point it at the pinned release binary.
 
 ## Z0203 release profile differs from the required one
 
-Cause: the workspace `[profile.release]` lacks a required key, sets it to another value, or sets an extra key.
-Fix: set `opt-level = "z"`, `lto = true`, `codegen-units = 1`, `panic = "abort"`, `strip = true` and `debug = false` in `[profile.release]` of the workspace Cargo.toml, and remove any other key.
+Cause: the workspace `[profile.release]` lacks a required key, sets it to another value, or sets an extra key. Also: a cargo configuration file that applies to the build sets `[profile.release]` (or a subtable) or an `include` key. The files are `.cargo/config.toml` and `.cargo/config` in the workspace root and each parent directory, and `config.toml` and `config` in `$CARGO_HOME` (else `$HOME/.cargo`).
+Fix: set `opt-level = "z"`, `lto = true`, `codegen-units = 1`, `panic = "abort"`, `strip = true` and `debug = false` in `[profile.release]` of the workspace Cargo.toml, and remove any other key. Remove `[profile.release]` and `include` from every cargo configuration file named in the error; the release profile comes only from the workspace Cargo.toml.
 
 ## Z0204 Cargo.lock missing
 
@@ -139,18 +139,18 @@ Fix: build zeno-executor at the pinned revision, or set `ZENO_EXEC` to a binary 
 
 ## Z0206 zeno-exec built from a modified tree
 
-Cause: the `zeno-exec` in use was built from a working tree with local changes. This is a warning.
+Cause: the `zeno-exec` in use was built from a working tree with local changes. This is a warning, and an error under `build --check`.
 Fix: build from a clean checkout; untracked files such as `.DS_Store` count.
 
 ## Z0207 artifact file missing or different
 
-Cause: `build --check` rebuilt the artifacts and a committed file is missing or differs.
-Fix: run `cargo zeno build` and commit, or find the non-reproducible input (check for `[profile.release]` in `.cargo/config.toml`).
+Cause: `build --check` rebuilt the artifacts and a committed file is missing or differs. Each hashes file records the `rustc` release and commit and the `zeno-exec` revision of the build, so another compiler or executor also shows as a difference.
+Fix: run `cargo zeno build` and commit, or find the non-reproducible input.
 
 ## Z0208 no contract crate or malformed contract metadata
 
 Cause: no workspace member has a `[package.metadata.zeno]` table, a contract crate has no `cdylib` target, or the table is malformed.
-Fix: write `[package.metadata.zeno]` with `artifacts = [{ name = "a-b", features = ["f"], metadata = "immutable" }]`; only `artifacts` is a key, `name` is required and unique, and `metadata` is `immutable` or `owner:<address>`.
+Fix: write `[package.metadata.zeno]` with `artifacts = [{ name = "a-b", features = ["f"], metadata = "immutable" }]`; only `artifacts` is a key, each entry has a `name`, unique in the workspace; without `artifacts`, the crate builds one artifact named after the package, and `metadata` is `immutable` or `owner:<address>`.
 
 ## Z0209 tool step failed
 
@@ -176,6 +176,11 @@ Fix: this file lists every code.
 
 Cause: a contract crate's tests failed or did not run.
 Fix: the failing tests are listed above.
+
+## Z0214 symbolic link leaves the workspace
+
+Cause: `build --check` copies the workspace, and a symbolic link in it is absolute, does not resolve, or resolves outside the workspace, so the build in the copy could write into the files it compares.
+Fix: replace the link with the files it points to, or with a relative link to a path inside the workspace.
 
 ## Z0301 float type or instruction
 
@@ -214,7 +219,7 @@ Fix: run tests with `cargo zeno test`
 
 ## Z0402 contract tests run outside cargo zeno test
 
-Cause: a test that uses `TestDomain` ran without `ZENO_FRESH=1`, so the artifacts it reads may be stale.
+Cause: a test that uses `TestDomain` ran without a valid `ZENO_FRESH` (one or more `name=code_hash` pairs joined by `,`, each hash 64 lowercase hex digits), so the artifacts it reads may be stale.
 Fix: run contract tests with `cargo zeno test`; run host tests with `cargo test --workspace --exclude <contract crates>`
 
 ## Z0403 method not in the interface
@@ -229,7 +234,7 @@ Fix: read the stderr lines in the message
 
 ## Z0405 artifact file missing
 
-Cause: `deploy` or `upgrade` could not read the artifact's `.wasm` or `.interface.json` file from the crate's `artifacts` directory.
+Cause: `deploy` or `upgrade` named an artifact that `cargo zeno test` did not build in this run, could not read the artifact's `.wasm`, `.interface.json` or `.hashes.json` file from the crate's `artifacts` directory, or found a file whose code hash differs from the one built.
 Fix: list the artifact in `[package.metadata.zeno]` and run `cargo zeno test`
 
 ## Z0406 command refused

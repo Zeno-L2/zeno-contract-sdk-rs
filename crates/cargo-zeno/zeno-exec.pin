@@ -1,11 +1,13 @@
-version = "0.1.0"
-revision = "caeaf764270b1489a53c860c6006026af208f924"
+version = "0.1.1"
+revision = "f229340d6544e69a1fd94a090ba32579f9bf1d2f"
 
 # SHA-256 of each release binary, keyed by platform: darwin-amd64,
 # darwin-arm64, linux-amd64, linux-arm64. A platform without an entry
-# skips the cache and the download.
+# skips the cache and the download. The checksums come from
+# scripts/release-zeno-exec.sh at the revision, and the release must
+# reproduce them.
 [sha256]
-darwin-amd64 = "46f86911cc0ad1a71e57a1780b342b4bd35bd76f2ba60d96433d92bb934c4d77"
-darwin-arm64 = "117e137dd7ec65ae45f47db2ea0baf938092583d18541fb2b8ea7a0c3c4f1f05"
-linux-amd64 = "d2ac21e4384508deed31e8ee89a5810f87d6c8e08f44ddcbc43702365d9d9665"
-linux-arm64 = "66f69d50c93cbfedded73466f3631fe1d3a8eb99995c5d455905fd7640f56d4b"
+darwin-amd64 = "fe0ea6f5b99d382eaab0d6e5c1fabeb2cfbaf92e0368d4fae38b642c27344121"
+darwin-arm64 = "ffd2f061ac910ce4ab39e7a40467e94a02a969418a85e31f5a0a264dcf20d318"
+linux-amd64 = "1f4765ff1c551f40cb7e0a2a7b9342cd5a821ac0f80d61694710101bb16ad838"
+linux-arm64 = "29a6eb67f0bd7ada3f2b1418acd0f73b9c8b2b2e84fc3a5a68153f27f67cbfd6"

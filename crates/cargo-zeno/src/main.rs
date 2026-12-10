@@ -110,9 +110,14 @@ fn execute(cmd: &Command, report: &mut Report) -> Result<(), Diag> {
     })?;
     let ws = build::load_workspace(&cargo, &cwd)?;
     let pin = zeno_exec::pin();
-    let exec = zeno_exec::resolve(&ws.root, &pin, &mut |note| eprintln!("{note}"))?;
-    let version = zeno_exec::version(&exec)?;
+    let exec = zeno_exec::resolve(&ws.root, &pin, &|k| std::env::var_os(k), &mut |note| {
+        eprintln!("{note}")
+    })?;
     let strict = matches!(cmd, Command::Build { check: true });
+    if strict {
+        zeno_exec::check_pinned_sum(&exec, &pin, zeno_exec::platform())?;
+    }
+    let version = zeno_exec::version(&exec)?;
     let (warnings, error) = zeno_exec::check_revision(&version, &pin, strict);
     report.warnings.extend(warnings);
     if let Some(e) = error {

@@ -25,9 +25,31 @@ pub(crate) fn storage_read(key: &[u8], out: &mut [u8]) -> i64 {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(test), not(target_arch = "wasm32")))]
 pub(crate) fn storage_read(_key: &[u8], _out: &mut [u8]) -> i64 {
     unreachable!("storage_read is a wasm host import")
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+std::thread_local! {
+    /// The leaves the host-side `storage_read` serves in unit tests.
+    pub(crate) static TEST_STORE: core::cell::RefCell<
+        std::collections::BTreeMap<std::vec::Vec<u8>, std::vec::Vec<u8>>,
+    > = Default::default();
+}
+
+/// -1 for an absent leaf, -2 when the leaf is longer than `out`, else
+/// the leaf copied into `out` and its length.
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(crate) fn storage_read(key: &[u8], out: &mut [u8]) -> i64 {
+    TEST_STORE.with(|store| match store.borrow().get(key) {
+        None => -1,
+        Some(leaf) if leaf.len() > out.len() => -2,
+        Some(leaf) => {
+            out[..leaf.len()].copy_from_slice(leaf);
+            leaf.len() as i64
+        }
+    })
 }
 
 /// Aborts the call with `code` and `data` as the revert data.

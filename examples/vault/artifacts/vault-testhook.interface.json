@@ -1,7 +1,7 @@
 {
   "interface_version": 1,
   "encoding": "zeno-selector-v1",
-  "code_hash": "41c9278ed7f69351fc64154e4984ea736b8e8d5a6946cf2f439a5e9103005b4e",
+  "code_hash": "3ebc9401b3c2002d1558c13d687067bc8df918bc06bc9c0f9f3b7a7f7380a61c",
   "methods": [
     {
       "name": "withdraw",
@@ -11,7 +11,7 @@
       "inputs": [
         {
           "name": "asset",
-          "type": "bytes32"
+          "type": "assetId"
         },
         {
           "name": "amount",
@@ -37,7 +37,7 @@
         }
       ],
       "outputs": [],
-      "description": "Credits and claims part of the attached deposit; the runtime refunds the rest. Test builds only."
+      "description": "Credits and claims part of the attached deposit; the runtime refunds the rest. A call with no deposit or a zero claim changes nothing. Test builds only."
     }
   ],
   "on_deposit": {
@@ -56,7 +56,7 @@
         },
         {
           "name": "asset",
-          "type": "bytes32",
+          "type": "assetId",
           "indexed": true
         },
         {
@@ -78,7 +78,7 @@
         },
         {
           "name": "asset",
-          "type": "bytes32",
+          "type": "assetId",
           "indexed": true
         },
         {
@@ -102,7 +102,7 @@
       "fields": [
         {
           "name": "asset",
-          "type": "bytes32"
+          "type": "assetId"
         },
         {
           "name": "requested",
@@ -188,7 +188,7 @@
         },
         {
           "name": "asset",
-          "type": "bytes32"
+          "type": "assetId"
         }
       ],
       "hashed": true,

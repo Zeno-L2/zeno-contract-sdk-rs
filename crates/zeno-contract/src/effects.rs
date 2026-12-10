@@ -28,7 +28,7 @@ pub(crate) static OUT: Buf<OUT_SIZE> = Buf::new();
 
 /// The error every add returns on a cap or an arena overflow.
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) struct Full;
+pub struct Full;
 
 /// The records of one call, in one arena. Event and withdrawal records
 /// append in call order; a key's write record is replaced in place.
@@ -38,7 +38,7 @@ pub(crate) struct Full;
 /// reserved, with the reserved width in the first byte. An event record
 /// is `2, topic_count u8, topics, data_len u16, data`. A withdrawal
 /// record is `3, recipient 20, asset 32, amount 32`.
-pub(crate) struct Effects {
+pub struct Effects {
     arena: [u8; ARENA_SIZE],
     len: usize,
     events: u32,
@@ -46,7 +46,8 @@ pub(crate) struct Effects {
 }
 
 impl Effects {
-    pub(crate) const fn new() -> Self {
+    #[allow(clippy::new_without_default)]
+    pub const fn new() -> Self {
         Effects {
             arena: [0; ARENA_SIZE],
             len: 0,
@@ -100,12 +101,7 @@ impl Effects {
     /// Records a write of `value`, or a removal when `value` is `None`,
     /// of the key whose value is `width` bytes wide. A second write of
     /// the key replaces its record in place.
-    pub(crate) fn write(
-        &mut self,
-        key: &[u8],
-        value: Option<&[u8]>,
-        width: usize,
-    ) -> Result<(), Full> {
+    pub fn write(&mut self, key: &[u8], value: Option<&[u8]>, width: usize) -> Result<(), Full> {
         if key.len() > usize::from(u8::MAX) || width == 0 || width > usize::from(u8::MAX) {
             return Err(Full);
         }
@@ -147,7 +143,7 @@ impl Effects {
     }
 
     /// The key's record, if any: `Some(None)` for a removal.
-    pub(crate) fn lookup(&self, key: &[u8]) -> Option<Option<&[u8]>> {
+    pub fn lookup(&self, key: &[u8]) -> Option<Option<&[u8]>> {
         let (_, marker) = self.find(key)?;
         let n = u16::from_be_bytes([self.arena[marker], self.arena[marker + 1]]);
         if n == REMOVED {
@@ -158,7 +154,7 @@ impl Effects {
     }
 
     /// Records an event with `topics` and the data `data` writes.
-    pub(crate) fn event(
+    pub fn event(
         &mut self,
         topics: &[[u8; 32]],
         data: impl FnOnce(&mut Writer<'_>),
@@ -190,7 +186,7 @@ impl Effects {
     }
 
     /// Records a withdrawal of `amount` of `asset` to `to`.
-    pub(crate) fn withdrawal(
+    pub fn withdrawal(
         &mut self,
         to: [u8; 20],
         asset: [u8; 32],
@@ -211,7 +207,7 @@ impl Effects {
 
     /// Encodes the effects as the call's result blob into `out` and
     /// returns its length.
-    pub(crate) fn encode(
+    pub fn encode(
         &self,
         out: &mut [u8],
         input_index: u64,
@@ -464,6 +460,21 @@ mod tests {
     }
 
     #[test]
+    fn a_full_arena_can_overflow_the_output_buffer() {
+        let mut e = Effects::new();
+        let key = |n: u16| [1, (n >> 8) as u8, n as u8];
+        for n in 0..1019u16 {
+            e.write(&key(n), Some(&[0]), 1).unwrap();
+        }
+        let mut out = [0u8; OUT_SIZE];
+        let n = e.encode(&mut out, 0, &[0; 32], |_| {}, &[0; 32]).unwrap();
+        assert_eq!(n, 12_286);
+        e.write(&key(1019), Some(&[0]), 1).unwrap();
+        assert_eq!(e.len, 8_160);
+        assert_eq!(e.encode(&mut out, 0, &[0; 32], |_| {}, &[0; 32]), Err(Full));
+    }
+
+    #[test]
     fn return_data_and_output_caps() {
         let e = Effects::new();
         assert!(encode(&e, &[0; 4096], [0; 32]).is_ok());
@@ -473,5 +484,301 @@ mod tests {
             e.encode(&mut small, 0, &[0; 32], |_| {}, &[0; 32]),
             Err(Full)
         );
+    }
+
+    /// A fixed-seed xorshift stream.
+    struct Rng(u64);
+
+    impl Rng {
+        fn new(seed: u64) -> Self {
+            Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1)
+        }
+
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+
+        fn byte(&mut self) -> u8 {
+            (self.next() >> 32) as u8
+        }
+
+        fn array<const N: usize>(&mut self) -> [u8; N] {
+            core::array::from_fn(|_| self.byte())
+        }
+    }
+
+    enum Op {
+        Write {
+            k: u8,
+            v: [u8; 32],
+        },
+        Remove {
+            k: u8,
+        },
+        WrongWidth {
+            k: u8,
+        },
+        Lookup {
+            k: u8,
+        },
+        Event {
+            topics: u8,
+            seed: u8,
+            len: u16,
+        },
+        Withdraw {
+            to: [u8; 20],
+            asset: [u8; 32],
+            amount: [u8; 32],
+        },
+    }
+
+    fn op(rng: &mut Rng) -> Op {
+        match rng.next() % 6 {
+            0 => Op::Write {
+                k: rng.byte(),
+                v: rng.array(),
+            },
+            1 => Op::Remove { k: rng.byte() },
+            2 => Op::WrongWidth { k: rng.byte() },
+            3 => Op::Lookup { k: rng.byte() },
+            4 => Op::Event {
+                topics: rng.byte(),
+                seed: rng.byte(),
+                len: rng.next() as u16,
+            },
+            _ => Op::Withdraw {
+                to: rng.array(),
+                asset: rng.array(),
+                amount: rng.array(),
+            },
+        }
+    }
+
+    /// The key bytes of key `k`, and the width of its value.
+    fn model_key(k: u8) -> (Vec<u8>, usize) {
+        let id = usize::from(k % 12);
+        let len = 1 + (id * 5) % 32;
+        let width = 1 + (id * 11) % 32;
+        (std::vec![id as u8; len], width)
+    }
+
+    /// A reader over a blob that panics when a field runs past its end.
+    struct Parser<'a> {
+        b: &'a [u8],
+        p: usize,
+    }
+
+    impl<'a> Parser<'a> {
+        fn take(&mut self, n: usize) -> &'a [u8] {
+            assert!(self.p + n <= self.b.len(), "blob truncated at {}", self.p);
+            let s = &self.b[self.p..self.p + n];
+            self.p += n;
+            s
+        }
+
+        fn u8(&mut self) -> u8 {
+            self.take(1)[0]
+        }
+
+        fn u16(&mut self) -> u16 {
+            u16::from_be_bytes(self.take(2).try_into().unwrap())
+        }
+
+        fn u32(&mut self) -> u32 {
+            u32::from_be_bytes(self.take(4).try_into().unwrap())
+        }
+
+        fn u64(&mut self) -> u64 {
+            u64::from_be_bytes(self.take(8).try_into().unwrap())
+        }
+
+        fn bytes(&mut self) -> &'a [u8] {
+            let n = self.u32() as usize;
+            self.take(n)
+        }
+    }
+
+    /// Keys in first-write order: key bytes, value width, last value.
+    type Writes = Vec<(Vec<u8>, usize, Option<Vec<u8>>)>;
+
+    fn model_write(
+        e: &mut Effects,
+        writes: &mut Writes,
+        used: &mut usize,
+        k: u8,
+        v: Option<&[u8; 32]>,
+    ) {
+        let (kb, w) = model_key(k);
+        let val = v.map(|v| v[..w].to_vec());
+        let exists = writes.iter().position(|x| x.0 == kb);
+        let size = 1 + 1 + kb.len() + 2 + w;
+        let want_ok = exists.is_some() || *used + size <= ARENA_SIZE;
+        let got = e.write(&kb, val.as_deref(), w);
+        assert_eq!(got.is_ok(), want_ok, "write ok mismatch");
+        if want_ok {
+            match exists {
+                Some(i) => writes[i].2 = val,
+                None => {
+                    writes.push((kb, w, val));
+                    *used += size;
+                }
+            }
+        }
+    }
+
+    /// One random call against a model of what it should record, and
+    /// the encoding of the result against an independent decoder.
+    fn check_grammar(seed: u64) {
+        let mut rng = Rng::new(seed);
+        let mut e = std::boxed::Box::new(Effects::new());
+        let mut writes: Writes = Vec::new();
+        let mut events: Vec<(Vec<[u8; 32]>, Vec<u8>)> = Vec::new();
+        let mut outs: Vec<([u8; 20], [u8; 32], [u8; 32])> = Vec::new();
+        let mut used = 0usize;
+
+        for _ in 0..rng.next() % 401 {
+            match op(&mut rng) {
+                Op::Write { k, v } => model_write(&mut e, &mut writes, &mut used, k, Some(&v)),
+                Op::Remove { k } => model_write(&mut e, &mut writes, &mut used, k, None),
+                Op::WrongWidth { k } => {
+                    let (kb, w) = model_key(k);
+                    if writes.iter().any(|x| x.0 == kb) {
+                        let w2 = if w == 32 { 31 } else { w + 1 };
+                        let wrong = std::vec![7u8; w2];
+                        assert!(
+                            e.write(&kb, Some(&wrong), w2).is_err(),
+                            "width change accepted"
+                        );
+                    }
+                }
+                Op::Lookup { k } => {
+                    let (kb, _) = model_key(k);
+                    let model = writes.iter().find(|x| x.0 == kb).map(|x| x.2.clone());
+                    let got = e.lookup(&kb).map(|o| o.map(<[u8]>::to_vec));
+                    assert_eq!(got, model, "lookup mismatch");
+                }
+                Op::Event { topics, seed, len } => {
+                    let nt = usize::from(topics % 6);
+                    let dl = usize::from(len) % 1100;
+                    let t: Vec<[u8; 32]> =
+                        (0..nt).map(|i| [seed.wrapping_add(i as u8); 32]).collect();
+                    let data: Vec<u8> = (0..dl).map(|i| (i as u8) ^ seed).collect();
+                    let size = 2 + 32 * nt + 2 + dl;
+                    let want_ok =
+                        events.len() < 64 && nt <= 4 && dl <= 1024 && used + size <= ARENA_SIZE;
+                    let got = e.event(&t, |w| w.raw(&data));
+                    assert_eq!(
+                        got.is_ok(),
+                        want_ok,
+                        "event ok mismatch nt={nt} dl={dl} used={used}"
+                    );
+                    if want_ok {
+                        events.push((t, data));
+                        used += size;
+                    }
+                }
+                Op::Withdraw { to, asset, amount } => {
+                    let want_ok = outs.len() < 32 && used + 85 <= ARENA_SIZE;
+                    assert_eq!(
+                        e.withdrawal(to, asset, amount).is_ok(),
+                        want_ok,
+                        "withdrawal ok mismatch"
+                    );
+                    if want_ok {
+                        outs.push((to, asset, amount));
+                        used += 85;
+                    }
+                }
+            }
+        }
+
+        let input_index = rng.next();
+        let contract: [u8; 32] = rng.array();
+        let claimed: [u8; 32] = rng.array();
+        let ret: Vec<u8> = (0..(rng.next() as u16 as usize % 4200))
+            .map(|i| i as u8)
+            .collect();
+        let mut expect = 2 + 8 + 4 + 4 + 4 + 4 + ret.len() + 32;
+        for (kb, _, v) in &writes {
+            expect += 4 + kb.len() + 4 + v.as_ref().map_or(0, Vec::len);
+        }
+        for (t, d) in &events {
+            expect += 32 + 8 + 4 + 4 + 32 * t.len() + 4 + d.len();
+        }
+        expect += outs.len() * (32 + 8 + 4 + 1 + 20 + 32 + 32 + 4);
+        let want_ok = ret.len() <= 4096 && expect <= OUT_SIZE;
+
+        let mut out = std::vec![0u8; OUT_SIZE];
+        let got = e.encode(&mut out, input_index, &contract, |w| w.raw(&ret), &claimed);
+        assert_eq!(
+            got.is_ok(),
+            want_ok,
+            "encode ok mismatch: expect {expect} bytes, ret {}",
+            ret.len()
+        );
+        let Ok(n) = got else { return };
+        assert_eq!(n, expect, "encoded length");
+
+        let mut p = Parser { b: &out[..n], p: 0 };
+        assert_eq!(p.u16(), 1, "result version");
+        assert_eq!(p.u64(), input_index, "input index");
+        assert_eq!(p.u32() as usize, writes.len(), "state diff count");
+        for (kb, _, v) in &writes {
+            let l = p.u32() as usize;
+            assert!(l <= 32, "local key over 32 bytes");
+            assert_eq!(p.take(l), &kb[..], "state diff key order or bytes");
+            let vl = p.u32();
+            match v {
+                None => assert_eq!(vl, 0xFFFF_FFFF, "removal must be empty"),
+                Some(v) => {
+                    assert_eq!(vl as usize, v.len());
+                    assert_eq!(p.take(vl as usize), &v[..]);
+                }
+            }
+        }
+        let ne = p.u32() as usize;
+        assert!(ne <= 64);
+        assert_eq!(ne, events.len());
+        for (i, (t, d)) in events.iter().enumerate() {
+            assert_eq!(p.take(32), &contract, "event contract id");
+            assert_eq!(p.u64(), input_index, "event input index");
+            assert_eq!(p.u32() as usize, i, "event index");
+            let nt = p.u32() as usize;
+            assert!(nt <= 4);
+            assert_eq!(nt, t.len());
+            for topic in t {
+                assert_eq!(p.take(32), topic);
+            }
+            let data = p.bytes();
+            assert!(data.len() <= 1024);
+            assert_eq!(data, &d[..]);
+        }
+        let no = p.u32() as usize;
+        assert!(no <= 32);
+        assert_eq!(no, outs.len());
+        for (i, (to, asset, amount)) in outs.iter().enumerate() {
+            assert_eq!(p.take(32), &contract, "source contract");
+            assert_eq!(p.u64(), input_index, "outbox input index");
+            assert_eq!(p.u32() as usize, i, "outbox index");
+            assert_eq!(p.u8(), 1, "kind");
+            assert_eq!(p.take(20), to);
+            assert_eq!(p.take(32), asset);
+            assert_eq!(p.take(32), amount);
+            assert_eq!(p.bytes().len(), 0, "withdrawal payload must be empty");
+        }
+        assert_eq!(p.bytes(), &ret[..], "return data");
+        assert_eq!(p.take(32), &claimed, "claimed deposit");
+        assert_eq!(p.p, n, "trailing bytes");
+    }
+
+    #[test]
+    fn encodings_match_an_independent_decoder() {
+        for seed in 1..=1000 {
+            check_grammar(seed);
+        }
     }
 }

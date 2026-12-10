@@ -1,10 +1,10 @@
 # zeno-contract-sdk-rs
 
-> Rust SDK for Zeno WASM contracts: `no_std` modules with a three-import ABI, built by `cargo zeno` and tested against zeno-executor's runtime.
+> Rust SDK for Zeno WASM contracts: `no_std` modules that import at most three host functions, built by `cargo zeno` and tested against zeno-executor's runtime.
 
 Example contracts: `examples/counter` and the reference vault `examples/vault`.
 
-Rule for custody contracts: `ctx.withdraw` is unbounded, so the contract's ledger, debited with `checked_sub` under `ctx.caller()` before the withdrawal, is the only guard. Only production artifacts such as `vault.*` are ever deployed, never a test-only artifact such as `vault-testhook.*`.
+Rule for custody contracts: the runtime bounds a contract's withdrawals and burns by its custody balance (`RUNTIME_FAULT` above it), but not per user, so the contract's ledger, debited with `checked_sub` under `ctx.caller()` before the withdrawal, is the only guard between users. Only production artifacts such as `vault.*` are ever deployed, never a test-only artifact such as `vault-testhook.*`.
 
 ## Docs
 

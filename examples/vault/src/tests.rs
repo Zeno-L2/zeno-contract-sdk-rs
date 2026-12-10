@@ -63,17 +63,19 @@ fn withdraw_payload(asset: &[u8], amount: u64, recipient: &[u8]) -> Vec<u8> {
 }
 
 /// Requires one state write at the leaf of `key` with `value`, and no
-/// write other than the storage quota leaf.
+/// write other than the storage quota leaf and the contract's custody
+/// leaf of `asset(1)`.
 fn check_leaf(r: &Receipt, c: &Contract, key: &[u8], value: Option<&[u8]>) {
     let leaf = c.leaf_path(key);
     let quota = c.leaf_path(&QUOTA_KEY);
+    let custody = c.leaf_path(&[&[0x00, 0x06][..], &asset(1).to_bytes()[..]].concat());
     let at_leaf: Vec<_> = r.state_diff.iter().filter(|w| w.path == leaf).collect();
     assert_eq!(at_leaf.len(), 1, "state diff: {:?}", r.state_diff);
     assert_eq!(at_leaf[0].value.as_deref(), value);
     assert!(
         r.state_diff
             .iter()
-            .all(|w| w.path == leaf || w.path == quota),
+            .all(|w| w.path == leaf || w.path == quota || w.path == custody),
         "state diff: {:?}",
         r.state_diff
     );
@@ -264,6 +266,38 @@ fn rejected_withdrawals_leave_the_balance() {
     assert_eq!(d.storage(&c, &key), Some(word(1000).to_vec()));
 }
 
+/// 2^64 plus `low`, as a big-endian word.
+fn above_u64(low: u8) -> [u8; 32] {
+    let mut b = [0u8; 32];
+    b[23] = 1;
+    b[31] = low;
+    b
+}
+
+#[test]
+fn insufficient_balance_borrows_across_limbs() {
+    let (mut d, a, c) = setup("vault");
+    let asset = asset(1);
+    d.deposit(&c, &a, asset, U256::from(u64::MAX))
+        .assert_success();
+    d.deposit(&c, &a, asset, U256::from(1u64)).assert_success();
+    let key = balance_key(&a, asset);
+    assert_eq!(d.storage(&c, &key), Some(above_u64(0).to_vec()));
+
+    let r = d.call(
+        &c,
+        &a,
+        "withdraw",
+        (asset, U256::from_be_bytes(above_u64(1)), recipient()),
+    );
+    r.assert_error(&VaultError::InsufficientBalance {
+        asset,
+        requested: U256::from_be_bytes(above_u64(1)),
+        available: U256::from_be_bytes(above_u64(0)),
+    });
+    assert_eq!(d.storage(&c, &key), Some(above_u64(0).to_vec()));
+}
+
 #[test]
 fn withdraw_from_an_absent_leaf_reverts() {
     let (mut d, a, c) = setup("vault");
@@ -312,6 +346,64 @@ fn balance_overflow_is_refunded() {
     let r = d.deposit(&c, &a, asset, U256::from(1u64));
     r.assert_error(&VaultError::BalanceOverflow);
     assert_eq!(r.outbox, [refund(&a, asset, 1)]);
+}
+
+#[test]
+fn a_withdrawal_above_custody_faults() {
+    let (mut d, a, c) = setup("vault");
+    let asset = asset(1);
+    let key = balance_key(&a, asset);
+    d.set_storage(&c, &key, Some(&word(1000)));
+    let r = d.call(&c, &a, "withdraw", (asset, U256::from(400u64), recipient()));
+    assert_eq!(r.status, Status::RuntimeFault);
+    assert!(r.outbox.is_empty());
+    assert!(r.state_diff.is_empty());
+    assert!(r.events.is_empty());
+    assert_eq!(d.storage(&c, &key), Some(word(1000).to_vec()));
+}
+
+#[test]
+fn a_low_gas_limit_runs_out_of_gas() {
+    let (mut d, a, c) = setup("vault");
+    d.set_plasma_limit(1);
+    let r = d.deposit(&c, &a, asset(1), U256::from(5u64));
+    assert_eq!(r.status, Status::OutOfGas);
+    assert_eq!(r.gas_used, 1);
+    assert!(r.state_diff.is_empty());
+    assert_eq!(r.outbox, [refund(&a, asset(1), 5)]);
+}
+
+#[test]
+fn a_withdrawal_above_the_cap_faults() {
+    let (mut d, a, c) = setup("vault");
+    let asset = asset(1);
+    d.deposit(&c, &a, asset, U256::from(1000u64))
+        .assert_success();
+    d.set_withdrawal_cap(asset, U256::from(100u64));
+    let r = d.call(&c, &a, "withdraw", (asset, U256::from(400u64), recipient()));
+    assert_eq!(r.status, Status::RuntimeFault);
+    assert!(r.outbox.is_empty());
+    assert!(r.state_diff.is_empty());
+    assert!(r.events.is_empty());
+    assert_eq!(
+        d.storage(&c, &balance_key(&a, asset)),
+        Some(word(1000).to_vec())
+    );
+    let r = d.call(&c, &a, "withdraw", (asset, U256::from(101u64), recipient()));
+    assert_eq!(r.status, Status::RuntimeFault);
+    assert!(r.outbox.is_empty());
+    d.call(&c, &a, "withdraw", (asset, U256::from(100u64), recipient()))
+        .assert_success();
+}
+
+#[test]
+fn deploy_honours_the_artifact_metadata() {
+    let mut d = TestDomain::new();
+    let a = d.account(0xA1);
+    let c = d.deploy("vault", &a);
+    d.buy_storage(&c, &a, 16384).assert_success();
+    let r = d.upgrade(&c, &a, "vault");
+    assert_eq!(r.status, Status::Unauthorized);
 }
 
 #[test]
@@ -372,6 +464,35 @@ fn test_hook_partial_claim() {
         }]
     );
     assert_eq!(r.outbox, [refund(&a, asset, 600)]);
+}
+
+#[test]
+fn test_hook_zero_claim_changes_nothing() {
+    let (mut d, a, c) = setup("vault-testhook");
+    let asset = asset(1);
+    let r = d.call_with_deposit(
+        &c,
+        &a,
+        "claim_partial",
+        (U256::ZERO,),
+        asset,
+        U256::from(1000u64),
+    );
+    r.assert_success();
+    assert_eq!(r.claimed_deposit, U256::ZERO);
+    assert!(r.state_diff.is_empty(), "state diff: {:?}", r.state_diff);
+    assert!(r.events.is_empty());
+    assert_eq!(r.outbox, [refund(&a, asset, 1000)]);
+}
+
+#[test]
+fn test_hook_without_a_deposit_changes_nothing() {
+    let (mut d, a, c) = setup("vault-testhook");
+    let r = d.call(&c, &a, "claim_partial", (U256::from(400u64),));
+    r.assert_success();
+    assert!(r.state_diff.is_empty(), "state diff: {:?}", r.state_diff);
+    assert!(r.events.is_empty());
+    assert!(r.outbox.is_empty());
 }
 
 #[test]

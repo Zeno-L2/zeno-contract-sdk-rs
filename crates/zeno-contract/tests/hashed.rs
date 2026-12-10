@@ -1,5 +1,12 @@
 //! A map is listed as hashed in the interface exactly when its key
 //! fields sum to more than 30 bytes.
+//!
+//! `fixtures/key-boundary.interface.json` holds the module's interface
+//! file with a zero `code_hash`, regenerated and compared by
+//! `the_interface_matches_the_fixture`. `ZENO_WRITE_KEY_BOUNDARY=1`
+//! rewrites it.
+
+use std::path::PathBuf;
 
 use zeno_contract::prelude::*;
 
@@ -40,4 +47,40 @@ fn keys_over_30_bytes_are_listed_as_hashed() {
     assert!(!hashed(&json, "key_30"), "30 key bytes:\n{json}");
     assert!(hashed(&json, "key_31"), "31 key bytes:\n{json}");
     assert!(hashed(&json, "key_32"), "32 key bytes:\n{json}");
+}
+
+#[test]
+fn the_interface_matches_the_fixture() {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/key-boundary.interface.json");
+    let text = probe::__zeno_interface().to_json(&"0".repeat(64));
+    if std::env::var_os("ZENO_WRITE_KEY_BOUNDARY").is_some_and(|v| v == "1") {
+        std::fs::write(&path, &text).unwrap();
+        return;
+    }
+    let committed = std::fs::read_to_string(&path)
+        .unwrap_or_else(|e| panic!("cannot read {}: {e}", path.display()));
+    if committed != text {
+        let mut want = text.lines();
+        let mut have = committed.lines();
+        let mut n = 1;
+        loop {
+            let (w, h) = (want.next(), have.next());
+            if w.is_none() && h.is_none() {
+                panic!(
+                    "{} differs from the generated text only in line endings or the final newline\nrun with ZENO_WRITE_KEY_BOUNDARY=1 to rewrite it",
+                    path.display()
+                );
+            }
+            if w != h {
+                panic!(
+                    "{} differs at line {n}\nfixture:   {}\ngenerated: {}\nrun with ZENO_WRITE_KEY_BOUNDARY=1 to rewrite it",
+                    path.display(),
+                    h.unwrap_or("(end of file)"),
+                    w.unwrap_or("(end of file)")
+                );
+            }
+            n += 1;
+        }
+    }
 }

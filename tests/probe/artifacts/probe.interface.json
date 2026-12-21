@@ -1,7 +1,7 @@
 {
   "interface_version": 1,
   "encoding": "zeno-selector-v1",
-  "code_hash": "3077e8032fae3573897b4d7a5994209e2dea9cfac1468c8c83c3651e5eeed908",
+  "code_hash": "7b7ff71689f547442fbe467741fe14ad9c95400e477a3fe4fd678ce2b8db0da5",
   "methods": [
     {
       "name": "put",

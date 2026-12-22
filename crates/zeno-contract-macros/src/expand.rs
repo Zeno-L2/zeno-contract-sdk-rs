@@ -4,6 +4,7 @@ use crate::parse::{ErrorEnum, Handler, Method, Model};
 use proc_macro2::{Span, TokenStream};
 use quote::{quote, quote_spanned};
 use sha3::{Digest, Sha3_256};
+use syn::ext::IdentExt;
 use syn::visit_mut::{self, VisitMut};
 use syn::{AttrStyle, Attribute, Ident, Lifetime, Type, TypeReference};
 
@@ -34,6 +35,12 @@ fn statik(ty: &Type) -> Type {
 /// it.
 fn local(name: &str) -> Ident {
     Ident::new(&format!("__zeno_{name}"), Span::mixed_site())
+}
+
+/// The name of `ident` in the interface: a raw identifier without its
+/// `r#`.
+fn plain(ident: &Ident) -> String {
+    ident.unraw().to_string()
 }
 
 fn topic(name: &str) -> Vec<u8> {
@@ -125,7 +132,7 @@ fn error_impl(error: &ErrorEnum) -> TokenStream {
 fn event_impl(event: &crate::parse::Event) -> TokenStream {
     let cfgs = &event.cfgs;
     let ident = &event.ident;
-    let topic = topic(&ident.to_string());
+    let topic = topic(&plain(ident));
     let out = local("out");
     let w = local("w");
     let indexed: Vec<&Ident> = event.fields.iter().filter(|f| f.2).map(|f| &f.0).collect();
@@ -350,18 +357,18 @@ fn interface_fn(model: &Model) -> TokenStream {
     }
     if let Some(h) = &model.handler {
         let mut r = new(ordinal, b'd');
-        r.text(&h.ident.to_string());
+        r.text(&plain(&h.ident));
         entries.push((&h.cfgs, r));
         ordinal += 1;
     }
     for e in &model.events {
         let mut r = new(ordinal, b'e');
-        let name = e.ident.to_string();
+        let name = plain(&e.ident);
         r.text(&name);
         r.bytes(&topic(&name));
         r.count(e.fields.len());
         for (n, ty, indexed) in &e.fields {
-            r.text(&n.to_string());
+            r.text(&plain(n));
             r.ty(ty);
             r.flag(*indexed);
         }
@@ -373,10 +380,10 @@ fn interface_fn(model: &Model) -> TokenStream {
         for v in &error.variants {
             let mut r = new(ordinal, b'r');
             r.bytes(&v.code.to_be_bytes());
-            r.text(&v.ident.to_string());
+            r.text(&plain(&v.ident));
             r.count(v.fields.len());
             for (n, ty) in &v.fields {
-                r.text(&n.to_string());
+                r.text(&plain(n));
                 r.ty(ty);
             }
             r.text(&v.doc);

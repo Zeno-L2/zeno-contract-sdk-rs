@@ -83,7 +83,7 @@ A user address starts with byte `0x00` and is not all zero. Contract codes are p
 
 ## Interface file
 
-`cargo zeno build` writes `artifacts/<name>.interface.json`. Its members are `interface_version`, `encoding`, `code_hash`, `methods`, `on_deposit`, `events`, `errors` and `storage`.
+`cargo zeno build` writes `artifacts/<name>.interface.json`. Its members are `interface_version`, `encoding`, `code_hash`, `methods`, `on_deposit`, `events`, `errors` and `storage`. A raw identifier is listed without its `r#`: a field `r#type` has the name `type`.
 
 - `code_hash` is SHA3-256 of the stripped module before instrumentation, the artifact's `code_hash`.
 - A method has `name`, `selector`, `payable`, `readonly`, `inputs` and `outputs`.

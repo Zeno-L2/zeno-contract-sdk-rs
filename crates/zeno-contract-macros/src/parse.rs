@@ -959,7 +959,7 @@ fn parse_storage(c: &mut syn::ItemConst, attr: &Attribute, errs: &mut Errors) ->
     Some(Storage {
         cfgs: cfgs(&c.attrs),
         ident: c.ident.clone(),
-        name: c.ident.to_string().to_lowercase(),
+        name: c.ident.unraw().to_string().to_lowercase(),
         namespace,
         key_names: key_names.unwrap_or_default(),
         key,

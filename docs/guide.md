@@ -10,7 +10,7 @@ cd demo
 cargo zeno test
 ```
 
-`--sdk-path` points the new crate at a checkout of this repository. Without it the crate depends on the published release tag. The name matches `[a-z][a-z0-9_]*` (error `Z0211` lists the other rules). The scaffold holds `Cargo.toml`, `src/lib.rs`, `src/tests.rs`, a `README.md`, a `.gitignore`, and copies of `LICENSE` and `rust-toolchain.toml`.
+`--sdk-path` points the new crate at a checkout of this repository. Without it the crate depends on the published release tag, which needs the `cargo zeno` of the same release: one built from a later commit stops with `Z0209`, because it reads the interface from records that an older SDK does not write. The name matches `[a-z][a-z0-9_]*` (error `Z0211` lists the other rules). The scaffold holds `Cargo.toml`, `src/lib.rs`, `src/tests.rs`, a `README.md`, a `.gitignore`, and copies of `LICENSE` and `rust-toolchain.toml`.
 
 ## The template module
 

@@ -552,7 +552,9 @@ fn interface_of(name: &str, raw: &[u8]) -> Result<Interface, Diag> {
         Diag::new(
             "Z0209",
             format!("the module of `{name}` carries no interface records"),
-            "put one #[contract] module in the crate",
+            "put one #[contract] module in the crate; if it has one, its zeno-contract is older \
+             than this cargo-zeno: use the cargo-zeno of the crate's SDK release, or create the \
+             project with `--sdk-path`",
         )
     };
     if section.is_empty() {
@@ -1117,6 +1119,7 @@ mod tests {
         let e = interface_of("a", &bare).err().unwrap();
         assert_eq!(e.code, "Z0209");
         assert!(e.message.contains("carries no interface records"), "{e:?}");
+        assert!(e.fix.contains("older than this cargo-zeno"), "{e:?}");
 
         let zero = record_of(&[&0u32.to_be_bytes(), b"n", &0u32.to_be_bytes()]);
         let e = interface_of("a", &module_with_section(&zero))

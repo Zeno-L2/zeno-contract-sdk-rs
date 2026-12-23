@@ -182,6 +182,11 @@ Fix: the failing tests are listed above.
 Cause: `build --check` copies the workspace, and a symbolic link in it is absolute, does not resolve, or resolves outside the workspace, so the build in the copy could write into the files it compares.
 Fix: replace the link with the files it points to, or with a relative link to a path inside the workspace.
 
+## Z0215 compiler without the wasm target
+
+Cause: the `rustc` that comes first on PATH has no standard library for `wasm32v1-none`. `rust-toolchain.toml` asks for that target, but only rustup reads the file. A Rust from Homebrew or from a system package ignores it.
+Fix: put the directory that `rustup which rustc` names in this workspace first on PATH. If that compiler is the one in use, run `rustup target add wasm32v1-none`.
+
 ## Z0301 float type or instruction
 
 Cause: the module uses f32 or f64, which the runtime refuses.

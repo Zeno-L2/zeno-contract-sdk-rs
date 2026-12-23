@@ -109,6 +109,7 @@ fn execute(cmd: &Command, report: &mut Report) -> Result<(), Diag> {
         )
     })?;
     let ws = build::load_workspace(&cargo, &cwd)?;
+    build::check_target(&ws.root)?;
     let pin = zeno_exec::pin();
     let exec = zeno_exec::resolve(&ws.root, &pin, &|k| std::env::var_os(k), &mut |note| {
         eprintln!("{note}")

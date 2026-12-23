@@ -100,6 +100,37 @@ fn rustc_version(dir: &Path) -> Result<String, Diag> {
         .ok_or_else(|| diag("Z0209", "rustc -vV printed no release or commit-hash line"))
 }
 
+/// The target every artifact is compiled for.
+const TARGET: &str = "wasm32v1-none";
+
+/// Refuses a compiler that has no standard library for `TARGET` when it
+/// runs in `dir`. The error it would end in tells the reader to run
+/// `rustup target add`, which changes nothing for a Rust that rustup did
+/// not install.
+pub fn check_target(dir: &Path) -> Result<(), Diag> {
+    let out = Command::new("rustc")
+        .args(["--print", "sysroot", "--print", "target-libdir"])
+        .args(["--target", TARGET])
+        .current_dir(dir)
+        .stderr(Stdio::from(std::io::stderr()))
+        .output()
+        .map_err(|e| diag("Z0209", format!("cannot run rustc --print: {e}")))?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut lines = text.lines();
+    let sysroot = lines.next();
+    if lines.next().is_some_and(|lib| Path::new(lib).is_dir()) {
+        return Ok(());
+    }
+    // A compiler that does not know the target prints nothing.
+    Err(diag(
+        "Z0215",
+        format!(
+            "the rustc {} has no {TARGET} target",
+            sysroot.map_or_else(|| "on PATH".into(), |s| format!("in {s}"))
+        ),
+    ))
+}
+
 /// The revision a `zeno-exec version` reports, with `+modified`
 /// appended when it was built from a modified tree.
 fn exec_revision(v: &zeno_exec::Version) -> String {
@@ -469,7 +500,7 @@ pub fn build(ws: &Workspace, exec: &Path, report: &mut Report) -> Result<(), Dia
                 "--release",
                 "--locked",
                 "--target",
-                "wasm32v1-none",
+                TARGET,
                 "-p",
                 &krate.package,
             ]);
@@ -482,7 +513,8 @@ pub fn build(ws: &Workspace, exec: &Path, report: &mut Report) -> Result<(), Dia
             // 2. Strip and hash.
             let built = stage
                 .join(name)
-                .join("wasm32v1-none/release")
+                .join(TARGET)
+                .join("release")
                 .join(format!("{}.wasm", krate.lib_name));
             let raw = std::fs::read(&built).map_err(|e| io_err("read", &built, e))?;
             let stripped = strip::strip(&raw)

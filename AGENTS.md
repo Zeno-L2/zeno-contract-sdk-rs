@@ -52,13 +52,13 @@ One contract per crate. `cargo zeno build` reads the interface file from the com
 | `ctx.deposit()` | the attached deposit, `None` when zero |
 | `ctx.claim_deposit(n)` | claims `n` of the deposit; above the claimable amount aborts -5 |
 | `ctx.emit(event)` | records an event |
-| `ctx.withdraw(to, asset, n)` | registers a withdrawal to a user address; the contract's custody balance bounds it (`RUNTIME_FAULT` above it), and only the caller's ledger guards between users, so debit it first |
+| `ctx.withdraw(to, asset, n)` | registers a withdrawal to a user address; the contract's custody balance and the domain's limit for one batch bound it (`RUNTIME_FAULT` above either), and only the caller's ledger guards between users, so debit it first |
 | `Item`, `Map` | `may_load`, `save`, `remove` |
 | Types (interface type) | integers and `bool` (same name), `U256` (`u256`), `Hash32`/`Caller`/`ContractId`/`CodeHash` (`hash`), `AssetId` (`assetId`), `L1Address` (`l1Address`), `[u8; N]` with N 1 to 32 (`bytesN`); arguments also take `&[u8]` (`bytes`) and `&str` (`string`) |
 
 `docs/api.md` has the full tables.
 
-The runtime credits a claimed deposit to the contract's custody balance and debits it by each withdrawal and burn. A call whose withdrawals and burns of an asset exceed that balance ends in `RUNTIME_FAULT` with full rollback. The balance is per contract, not per user, so the ledger is the only guard between users. Before `ctx.withdraw`, reject a zero amount, check the recipient, debit the caller's ledger keyed by `ctx.caller()` with `checked_sub`, and remove the leaf at zero:
+The runtime credits a claimed deposit to the contract's custody balance and debits it by each withdrawal and burn. A call whose withdrawals and burns of an asset exceed that balance ends in `RUNTIME_FAULT` with full rollback. The balance is per contract, not per user, so the ledger is the only guard between users. The domain's limit for one batch, which ZNN, QSR and bridged tokens always have, ends a call the same way. The contract cannot read it, so let a caller withdraw part of a balance: a method that only pays out everything fails every time above the limit. Before `ctx.withdraw`, reject a zero amount, check the recipient, debit the caller's ledger keyed by `ctx.caller()` with `checked_sub`, and remove the leaf at zero:
 
 ```rust
 if amount.is_zero() {

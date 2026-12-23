@@ -81,7 +81,7 @@ Value arrives as a deposit attached to a call. `ctx.deposit()` returns it, or `N
 
 - A method marked `#[method(payable)]` may claim the deposit. A plain `#[method]` claims nothing, so the runtime refunds an attached deposit in full.
 - `ctx.claim_deposit(amount)` claims `amount`. A claim above the deposit aborts -5. A second claim replaces the first.
-- The runtime refunds the part of the deposit that the call does not claim. A failed call refunds all of it.
+- The runtime refunds the part of the deposit that the call does not claim. A failed call refunds all of it. A refund goes to the sender's L1 account the way a withdrawal does: it is paid out once the batch is final and the refund is relayed and released, not at once.
 - `#[on_deposit]` marks the handler for an empty payload. Without one, an empty payload aborts -3.
 
 A claimed deposit stays in the contract until a `ctx.withdraw` sends it out. The method below credits the full deposit to a ledger entry. The reference vault in `examples/vault` is the complete custody pattern: it also pays balances out.
@@ -120,7 +120,9 @@ The recipient must be a user address: the first byte is `0x00` and the address i
 
 The custody balance bounds the contract as a whole, not each user, so the contract's own ledger is the only guard between users. Before `ctx.withdraw`: reject a zero amount, check the recipient, load the caller's balance under `ctx.caller()` (never an account taken from the arguments), compute the remainder with `checked_sub` and return your error on `None`, then save the remainder or remove the leaf at zero.
 
-The method below does exactly this against `CREDITS`.
+The domain also limits how much of an asset one batch may withdraw. ZNN, QSR and tokens an embedded contract owns, such as bridged ones, always have such a limit, which Settlement's administrator sets. A token a user issued has none. A call whose withdrawals and burns of an asset exceed the limit ends in `RUNTIME_FAULT` with full rollback, whatever the contract holds. The contract cannot read the limit, and none of its own error codes reaches the caller. So let a caller take out part of a balance. A larger one then leaves with several calls, spread over several batches. A method that can only pay out everything at once fails every time once the amount has grown above the limit, until the administrator raises it.
+
+The method below follows all of this against `CREDITS`.
 
 <!-- guide-test: module -->
 ```rust

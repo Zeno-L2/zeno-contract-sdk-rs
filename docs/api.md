@@ -36,6 +36,8 @@ Arguments the attributes do not accept give `Z0107`. A type the codec does not s
 
 The claimable amount is the deposit in a deposit handler or a `payable` method, and zero elsewhere. The runtime refunds the part of a deposit that the call does not claim.
 
+A withdrawal is also bounded by what the domain lets one batch withdraw of the asset. A call above that ends in `RUNTIME_FAULT` as well: see [Withdrawals](guide.md#withdrawals).
+
 ## Item and Map
 
 | Method | Behaviour |

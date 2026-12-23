@@ -100,6 +100,36 @@ fn rustc_version(dir: &Path) -> Result<String, Diag> {
         .ok_or_else(|| diag("Z0209", "rustc -vV printed no release or commit-hash line"))
 }
 
+/// The target every artifact is compiled for.
+const TARGET: &str = "wasm32v1-none";
+
+/// Names the compiler that runs in `dir` when it has no standard library
+/// for `TARGET`. `None` when it has one, or does not answer. For a build
+/// that has failed: cargo then advises `rustup target add`, which changes
+/// nothing for a Rust that rustup did not install. A warning beside the
+/// error, since cargo's `build-std` works without the library and the
+/// build may have failed for another reason.
+fn missing_target(dir: &Path) -> Option<Diag> {
+    let out = Command::new("rustc")
+        .args(["--print", "sysroot", "--print", "target-libdir"])
+        .args(["--target", TARGET])
+        .current_dir(dir)
+        .output()
+        .ok()?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut lines = text.lines();
+    let place = match (out.status.code()?, lines.next(), lines.next()) {
+        (0, Some(sysroot), Some(lib)) if !Path::new(lib).is_dir() => format!("in {sysroot}"),
+        // How rustc ends for a target it does not know.
+        (1, None, _) => "on PATH".to_string(),
+        _ => return None,
+    };
+    Some(diag(
+        "Z0215",
+        format!("the rustc {place} has no {TARGET} target"),
+    ))
+}
+
 /// The revision a `zeno-exec version` reports, with `+modified`
 /// appended when it was built from a modified tree.
 fn exec_revision(v: &zeno_exec::Version) -> String {
@@ -469,7 +499,7 @@ pub fn build(ws: &Workspace, exec: &Path, report: &mut Report) -> Result<(), Dia
                 "--release",
                 "--locked",
                 "--target",
-                "wasm32v1-none",
+                TARGET,
                 "-p",
                 &krate.package,
             ]);
@@ -477,12 +507,14 @@ pub fn build(ws: &Workspace, exec: &Path, report: &mut Report) -> Result<(), Dia
             cmd.arg("--target-dir")
                 .arg(stage.join(name))
                 .env("CARGO_ENCODED_RUSTFLAGS", &flags);
-            run_step(cmd, &format!("cargo build for artifact `{name}`"))?;
+            run_step(cmd, &format!("cargo build for artifact `{name}`"))
+                .inspect_err(|_| report.warnings.extend(missing_target(&ws.root)))?;
 
             // 2. Strip and hash.
             let built = stage
                 .join(name)
-                .join("wasm32v1-none/release")
+                .join(TARGET)
+                .join("release")
                 .join(format!("{}.wasm", krate.lib_name));
             let raw = std::fs::read(&built).map_err(|e| io_err("read", &built, e))?;
             let stripped = strip::strip(&raw)

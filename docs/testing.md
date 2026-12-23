@@ -30,8 +30,8 @@ Buy storage before the first call that writes. Without it the call fails with `S
 ## Limits
 
 - Every `call` and `deposit` carries a plasma limit of 100,000,000 (`DEFAULT_PLASMA_LIMIT`), the most one input may use on chain. `set_plasma_limit` changes it for the later calls. A limit below the module's load cost gives `Status::OutOfGas` with `gas_used` equal to the limit. A limit above 100,000,000 makes `zeno-exec` refuse the call (`Z0406`).
-- Every asset's withdrawal cap starts at 2^256 - 1, as Settlement writes it on an asset's first deposit. `set_withdrawal_cap` lowers it to the domain's configured value. The harness applies the cap to each input, while Settlement also applies it to each batch's total.
-- A withdrawal or burn above the contract's custody balance ends in `RUNTIME_FAULT`.
+- Every asset's withdrawal cap starts at 2^256 - 1, as Settlement writes it on the first deposit of a token a user issued. ZNN, QSR and bridged tokens have a lower one on chain, which the administrator sets: give the asset one with `set_withdrawal_cap` and test that a balance above it can still be withdrawn in parts. The harness applies the cap to each input, while Settlement also applies it to each batch's total.
+- A withdrawal or burn above the contract's custody balance or above the asset's cap ends in `RUNTIME_FAULT`.
 
 ## Receipt
 

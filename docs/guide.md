@@ -120,7 +120,9 @@ The recipient must be a user address: the first byte is `0x00` and the address i
 
 The custody balance bounds the contract as a whole, not each user, so the contract's own ledger is the only guard between users. Before `ctx.withdraw`: reject a zero amount, check the recipient, load the caller's balance under `ctx.caller()` (never an account taken from the arguments), compute the remainder with `checked_sub` and return your error on `None`, then save the remainder or remove the leaf at zero.
 
-The method below does exactly this against `CREDITS`.
+The domain also limits how much of an asset one batch may withdraw. ZNN, QSR and tokens an embedded contract owns, such as bridged ones, always have such a limit, which Settlement's administrator sets. A token a user issued has none. A call whose withdrawals and burns of an asset exceed the limit ends in `RUNTIME_FAULT` with full rollback, whatever the contract holds. The contract cannot read the limit, and none of its own error codes reaches the caller. So let a caller take out part of a balance. A larger one then leaves with several calls, spread over several batches. A method that can only pay out everything at once fails every time once the amount has grown above the limit, until the administrator raises it.
+
+The method below follows all of this against `CREDITS`.
 
 <!-- guide-test: module -->
 ```rust

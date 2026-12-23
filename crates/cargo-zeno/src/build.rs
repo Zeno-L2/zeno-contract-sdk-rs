@@ -103,31 +103,29 @@ fn rustc_version(dir: &Path) -> Result<String, Diag> {
 /// The target every artifact is compiled for.
 const TARGET: &str = "wasm32v1-none";
 
-/// Refuses a compiler that has no standard library for `TARGET` when it
-/// runs in `dir`. The error it would end in tells the reader to run
-/// `rustup target add`, which changes nothing for a Rust that rustup did
-/// not install.
-pub fn check_target(dir: &Path) -> Result<(), Diag> {
+/// Names the compiler that runs in `dir` when it has no standard library
+/// for `TARGET`. `None` when it has one, or does not answer. Asked only
+/// after a build has failed: cargo's `build-std` works without one, and
+/// a missing one makes cargo advise `rustup target add`, which changes
+/// nothing for a Rust that rustup did not install.
+fn missing_target(dir: &Path) -> Option<Diag> {
     let out = Command::new("rustc")
         .args(["--print", "sysroot", "--print", "target-libdir"])
         .args(["--target", TARGET])
         .current_dir(dir)
-        .stderr(Stdio::from(std::io::stderr()))
         .output()
-        .map_err(|e| diag("Z0209", format!("cannot run rustc --print: {e}")))?;
+        .ok()?;
     let text = String::from_utf8_lossy(&out.stdout);
     let mut lines = text.lines();
-    let sysroot = lines.next();
-    if lines.next().is_some_and(|lib| Path::new(lib).is_dir()) {
-        return Ok(());
-    }
-    // A compiler that does not know the target prints nothing.
-    Err(diag(
+    let place = match (out.status.code()?, lines.next(), lines.next()) {
+        (0, Some(sysroot), Some(lib)) if !Path::new(lib).is_dir() => format!("in {sysroot}"),
+        // How rustc ends for a target it does not know.
+        (1, None, _) => "on PATH".to_string(),
+        _ => return None,
+    };
+    Some(diag(
         "Z0215",
-        format!(
-            "the rustc {} has no {TARGET} target",
-            sysroot.map_or_else(|| "on PATH".into(), |s| format!("in {s}"))
-        ),
+        format!("the rustc {place} has no {TARGET} target"),
     ))
 }
 
@@ -508,7 +506,8 @@ pub fn build(ws: &Workspace, exec: &Path, report: &mut Report) -> Result<(), Dia
             cmd.arg("--target-dir")
                 .arg(stage.join(name))
                 .env("CARGO_ENCODED_RUSTFLAGS", &flags);
-            run_step(cmd, &format!("cargo build for artifact `{name}`"))?;
+            run_step(cmd, &format!("cargo build for artifact `{name}`"))
+                .map_err(|e| missing_target(&ws.root).unwrap_or(e))?;
 
             // 2. Strip and hash.
             let built = stage

@@ -40,21 +40,20 @@ exec '{}' "$@"
     dir
 }
 
-/// The errors and fixes of `cargo zeno <command>` in this workspace, with the
-/// script that gives `answer` first on PATH.
-fn errors(tag: &str, answer: &str, command: &str) -> Vec<String> {
+/// What `cargo zeno <command>` says in this workspace about its build,
+/// with the script that gives `answer` first on PATH: the lines of its
+/// error, and those of a warning about the target.
+fn said(tag: &str, answer: &str, command: &str) -> (Vec<String>, Vec<String>) {
     let dir = fake_rustc(tag, answer);
     let out = run(&dir, command);
     std::fs::remove_dir_all(&dir).unwrap();
     assert_eq!(out.status.code(), Some(1), "{out:?}");
     let text = String::from_utf8_lossy(&out.stderr);
-    // The script's zeno-exec is not the pinned one, which is a warning
-    // with a fix of its own.
-    text.lines()
-        .skip_while(|l| !l.starts_with("error[Z"))
-        .filter(|l| l.starts_with("error[Z") || l.starts_with("fix: "))
-        .map(String::from)
-        .collect()
+    let from = |start: &str| {
+        let lines = text.lines().skip_while(|l| !l.starts_with(start));
+        lines.take(2).map(String::from).collect()
+    };
+    (from("error[Z"), from("warning[Z0215]"))
 }
 
 fn run(dir: &Path, command: &str) -> Output {
@@ -69,45 +68,50 @@ fn run(dir: &Path, command: &str) -> Output {
         .unwrap()
 }
 
+const FAILED: &str = "error[Z0209]: cargo build for artifact `counter` exited with";
+
 #[test]
 fn a_failed_build_names_a_compiler_without_the_target_and_the_way_out() {
     let absent = "printf '%s\\n' /opt/homebrew/Cellar/rust/1.100.1 /opt/homebrew/Cellar/rust/1.100.1/none/lib; exit 0";
     for command in ["build", "test"] {
-        let errors = errors(&format!("absent-{command}"), absent, command);
-        assert_eq!(errors.len(), 2, "{errors:?}");
+        let (error, warning) = said(&format!("absent-{command}"), absent, command);
+        assert!(error[0].starts_with(FAILED), "{error:?}");
+        assert_eq!(warning.len(), 2, "{warning:?}");
         assert_eq!(
-            errors[0],
-            "error[Z0215]: the rustc in /opt/homebrew/Cellar/rust/1.100.1 has no wasm32v1-none target"
+            warning[0],
+            "warning[Z0215]: the rustc in /opt/homebrew/Cellar/rust/1.100.1 has no wasm32v1-none target"
         );
-        assert!(errors[1].contains("`rustup which rustc`"), "{errors:?}");
+        assert!(
+            warning[1].starts_with("fix: ") && warning[1].contains("`rustup which rustc`"),
+            "{warning:?}"
+        );
     }
 }
 
 #[test]
 fn so_does_one_that_does_not_know_the_target() {
-    let errors = errors(
+    let (error, warning) = said(
         "unknown",
         "echo 'error: no such target' >&2; exit 1",
         "build",
     );
+    assert!(error[0].starts_with(FAILED), "{error:?}");
     assert_eq!(
-        errors[0],
-        "error[Z0215]: the rustc on PATH has no wasm32v1-none target"
+        warning[0],
+        "warning[Z0215]: the rustc on PATH has no wasm32v1-none target"
     );
 }
 
 #[test]
-fn another_failure_keeps_its_own_error() {
+fn another_failure_says_nothing_of_the_target() {
     // With the target, and with a compiler that crashes.
     for (tag, answer) in [
         ("present", "printf '%s\\n' / /; exit 0"),
         ("crash", "kill -ABRT $$"),
         ("panic", "exit 101"),
     ] {
-        let errors = errors(tag, answer, "build");
-        assert!(
-            errors[0].starts_with("error[Z0209]: cargo build for artifact"),
-            "{tag}: {errors:?}"
-        );
+        let (error, warning) = said(tag, answer, "build");
+        assert!(error[0].starts_with(FAILED), "{tag}: {error:?}");
+        assert!(warning.is_empty(), "{tag}: {warning:?}");
     }
 }

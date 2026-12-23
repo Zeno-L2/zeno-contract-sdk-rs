@@ -104,10 +104,11 @@ fn rustc_version(dir: &Path) -> Result<String, Diag> {
 const TARGET: &str = "wasm32v1-none";
 
 /// Names the compiler that runs in `dir` when it has no standard library
-/// for `TARGET`. `None` when it has one, or does not answer. Asked only
-/// after a build has failed: cargo's `build-std` works without one, and
-/// a missing one makes cargo advise `rustup target add`, which changes
-/// nothing for a Rust that rustup did not install.
+/// for `TARGET`. `None` when it has one, or does not answer. For a build
+/// that has failed: cargo then advises `rustup target add`, which changes
+/// nothing for a Rust that rustup did not install. A warning beside the
+/// error, since cargo's `build-std` works without the library and the
+/// build may have failed for another reason.
 fn missing_target(dir: &Path) -> Option<Diag> {
     let out = Command::new("rustc")
         .args(["--print", "sysroot", "--print", "target-libdir"])
@@ -507,7 +508,7 @@ pub fn build(ws: &Workspace, exec: &Path, report: &mut Report) -> Result<(), Dia
                 .arg(stage.join(name))
                 .env("CARGO_ENCODED_RUSTFLAGS", &flags);
             run_step(cmd, &format!("cargo build for artifact `{name}`"))
-                .map_err(|e| missing_target(&ws.root).unwrap_or(e))?;
+                .inspect_err(|_| report.warnings.extend(missing_target(&ws.root)))?;
 
             // 2. Strip and hash.
             let built = stage

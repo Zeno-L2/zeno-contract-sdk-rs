@@ -81,7 +81,7 @@ Value arrives as a deposit attached to a call. `ctx.deposit()` returns it, or `N
 
 - A method marked `#[method(payable)]` may claim the deposit. A plain `#[method]` claims nothing, so the runtime refunds an attached deposit in full.
 - `ctx.claim_deposit(amount)` claims `amount`. A claim above the deposit aborts -5. A second claim replaces the first.
-- The runtime refunds the part of the deposit that the call does not claim. A failed call refunds all of it.
+- The runtime refunds the part of the deposit that the call does not claim. A failed call refunds all of it. A refund goes to the sender's L1 account the way a withdrawal does: it is paid out once the batch is final and the refund is relayed and released, not at once.
 - `#[on_deposit]` marks the handler for an empty payload. Without one, an empty payload aborts -3.
 
 A claimed deposit stays in the contract until a `ctx.withdraw` sends it out. The method below credits the full deposit to a ledger entry. The reference vault in `examples/vault` is the complete custody pattern: it also pays balances out.

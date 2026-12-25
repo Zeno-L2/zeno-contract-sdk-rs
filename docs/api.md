@@ -32,7 +32,7 @@ Arguments the attributes do not accept give `Z0107`. A type the codec does not s
 | `deposit()` | `Option<Deposit>` | the attached deposit, `None` when its amount is zero |
 | `claim_deposit(amount)` | `()` | claims `amount`; a second claim replaces the first; above the claimable amount aborts -5 |
 | `emit(event)` | `()` | records an event; aborts -4 on a cap breach |
-| `withdraw(to, asset, amount)` | `()` | registers a withdrawal; aborts -9 unless `to` is a user address, then -4 on a cap breach; the contract's custody balance bounds it, so a call whose withdrawals and burns of an asset exceed it ends in `RUNTIME_FAULT` with full rollback |
+| `withdraw(to, asset, amount)` | `()` | registers a withdrawal; aborts -9 unless `to` is a user address, then -4 on a cap breach; the contract's custody balance bounds it, so a call whose withdrawals and burns of an asset exceed it ends in `RUNTIME_FAULT` with full rollback, and so does a call that withdraws a zero amount |
 
 The claimable amount is the deposit in a deposit handler or a `payable` method, and zero elsewhere. The runtime refunds the part of a deposit that the call does not claim.
 

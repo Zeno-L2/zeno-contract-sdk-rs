@@ -548,15 +548,19 @@ fn interface_of(name: &str, raw: &[u8]) -> Result<Interface, Diag> {
             format!("cannot read the interface records of `{name}`: {e}"),
         )
     })?;
-    let no_records = || {
+    let no_records = |fix: &str| {
         Diag::new(
             "Z0209",
             format!("the module of `{name}` carries no interface records"),
-            "put one #[contract] module in the crate",
+            fix,
         )
     };
     if section.is_empty() {
-        return Err(no_records());
+        return Err(no_records(
+            "put one #[contract] module in the crate; if this build compiles one, its \
+             zeno-contract is probably older than this cargo-zeno: use the cargo-zeno of the \
+             crate's SDK release, or create the project with `--sdk-path`",
+        ));
     }
     let interface = Interface::from_section(section.leak()).map_err(|e| {
         diag(
@@ -564,8 +568,12 @@ fn interface_of(name: &str, raw: &[u8]) -> Result<Interface, Diag> {
             format!("the interface records of `{name}` do not decode: {e}"),
         )
     })?;
+    // The record count is there, so the SDK writes the records.
     if interface.entries() == 0 {
-        return Err(no_records());
+        return Err(no_records(
+            "the #[contract] module declares nothing in this build: mark a function #[method] or \
+             #[on_deposit], or add an #[event], #[contract_error] or #[storage] item",
+        ));
     }
     interface.check().map_err(|m| check_diag(&m))?;
     Ok(interface)
@@ -1117,6 +1125,7 @@ mod tests {
         let e = interface_of("a", &bare).err().unwrap();
         assert_eq!(e.code, "Z0209");
         assert!(e.message.contains("carries no interface records"), "{e:?}");
+        assert!(e.fix.contains("older than this cargo-zeno"), "{e:?}");
 
         let zero = record_of(&[&0u32.to_be_bytes(), b"n", &0u32.to_be_bytes()]);
         let e = interface_of("a", &module_with_section(&zero))
@@ -1124,6 +1133,7 @@ mod tests {
             .unwrap();
         assert_eq!(e.code, "Z0209");
         assert!(e.message.contains("carries no interface records"), "{e:?}");
+        assert!(e.fix.contains("declares nothing in this build"), "{e:?}");
 
         let mut one = record_of(&[&0u32.to_be_bytes(), b"d", b"deposit"]);
         one.extend(record_of(&[&1u32.to_be_bytes(), b"n", &1u32.to_be_bytes()]));

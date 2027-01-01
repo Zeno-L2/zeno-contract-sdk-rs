@@ -1,0 +1,6 @@
+error: Z0115: the event has generics
+       fix: drop the generics; a text or bytes field is `&'static str` or `&'static [u8]`, and the argument it comes from is declared `&'static` too
+  --> tests/ui/z0115_event_with_lifetime.rs:10:18
+   |
+10 |     pub struct Ev<'a> {
+   |                  ^^^^

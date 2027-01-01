@@ -75,6 +75,30 @@ Codes below zero belong to the SDK (`docs/api.md`). Your codes start at 1.
     }
 ```
 
+A field can also hold text or bytes that come from an argument or a constant. An event takes no generics, so the field's type is `&'static str` or `&'static [u8]`. The argument is declared `&'static` too, in the method and in every helper that passes it on. That is safe, because a call's arguments stay in memory until the call ends. Bytes that the method computes or loads from storage do not live that long: give them a `[u8; N]` field, with N up to 32.
+
+An event's data is at most 1 KiB, and more aborts the call with -4. A text or bytes field takes 4 bytes more than its content.
+
+<!-- guide-test: module -->
+```rust
+    /// An account left a note.
+    #[event]
+    pub struct Noted {
+        #[indexed]
+        pub account: Caller,
+        pub text: &'static str,
+    }
+
+    /// Records the caller's note as an event.
+    #[method]
+    pub fn note(ctx: &mut Ctx, text: &'static str) {
+        let account = ctx.caller();
+        ctx.emit(Noted { account, text });
+    }
+```
+
+The fields of an error variant hold text and bytes in the same way. They take at most 4 KiB in all. Above that the call aborts with -4, not with the variant's code.
+
 ## Deposits
 
 Value arrives as a deposit attached to a call. `ctx.deposit()` returns it, or `None` when its amount is zero. The runtime credits each claimed deposit to the contract's custody balance for that asset. The contract sends value out with `ctx.withdraw`, which debits that balance. A call whose withdrawals and burns of an asset exceed the custody balance ends in `RUNTIME_FAULT` with full rollback. The contract keeps its own ledger in storage, because the custody balance is not per user.

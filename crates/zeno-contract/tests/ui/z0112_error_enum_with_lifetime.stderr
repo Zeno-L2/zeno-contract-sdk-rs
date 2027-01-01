@@ -1,0 +1,6 @@
+error: Z0112: the error enum has generics
+       fix: drop the generics; a text or bytes field is `&'static str` or `&'static [u8]`, and the argument it comes from is declared `&'static` too
+  --> tests/ui/z0112_error_enum_with_lifetime.rs:10:19
+   |
+10 |     pub enum Error<'a> {
+   |                   ^^^^

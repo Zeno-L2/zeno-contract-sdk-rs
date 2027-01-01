@@ -60,7 +60,7 @@ Fix: add a `///` line; it becomes the interface description.
 ## Z0112 invalid error enum
 
 Cause: the module has a second `#[contract_error]` enum, the attribute is not on an enum, or the enum has generics or tuple variants.
-Fix: use unit or named-field variants in one enum.
+Fix: use unit or named-field variants in one enum without generics. A text or bytes field is `&'static str` or `&'static [u8]`, and the argument it comes from is declared `&'static` too. Bytes that the method computes go into a `[u8; N]` field.
 
 ## Z0113 too many indexed event fields
 
@@ -75,7 +75,7 @@ Fix: index only Hash32, Caller, ContractId, CodeHash, AssetId, [u8; 32] or U256,
 ## Z0115 invalid event
 
 Cause: an event is not a named-field struct, has generics, or shares its name with another event.
-Fix: use a named-field struct with a unique name.
+Fix: use a named-field struct with a unique name and no generics. A text or bytes field is `&'static str` or `&'static [u8]`, and the argument it comes from is declared `&'static` too. Bytes that the method computes go into a `[u8; N]` field.
 
 ## Z0116 invalid storage namespace
 

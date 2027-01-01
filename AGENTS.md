@@ -54,7 +54,7 @@ One contract per crate. `cargo zeno build` reads the interface file from the com
 | `ctx.emit(event)` | records an event |
 | `ctx.withdraw(to, asset, n)` | registers a withdrawal to a user address; the contract's custody balance bounds it (`RUNTIME_FAULT` above it), and only the caller's ledger guards between users, so debit it first |
 | `Item`, `Map` | `may_load`, `save`, `remove` |
-| Types (interface type) | integers and `bool` (same name), `U256` (`u256`), `Hash32`/`Caller`/`ContractId`/`CodeHash` (`hash`), `AssetId` (`assetId`), `L1Address` (`l1Address`), `[u8; N]` with N 1 to 32 (`bytesN`); arguments also take `&[u8]` (`bytes`) and `&str` (`string`) |
+| Types (interface type) | integers and `bool` (same name), `U256` (`u256`), `Hash32`/`Caller`/`ContractId`/`CodeHash` (`hash`), `AssetId` (`assetId`), `L1Address` (`l1Address`), `[u8; N]` with N 1 to 32 (`bytesN`); arguments also take `&[u8]` (`bytes`) and `&str` (`string`). A field of an event or an error holds them as `&'static [u8]` and `&'static str`, and the argument it comes from is then declared `&'static` too |
 
 `docs/api.md` has the full tables.
 

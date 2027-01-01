@@ -94,6 +94,11 @@ pub struct Model {
 
 const HELPERS: [&str; 5] = ["method", "on_deposit", "contract_error", "event", "storage"];
 
+/// The fix for generics on an event or the error enum. The compiler
+/// suggests a lifetime parameter for a field of type `&str`, so most
+/// authors who reach this error have text or bytes in a field.
+const NO_GENERICS: &str = "drop the generics; a text or bytes field is `&'static str` or `&'static [u8]`, and the argument it comes from is declared `&'static` too";
+
 fn last_ident(path: &syn::Path) -> Option<&Ident> {
     path.segments.last().map(|s| &s.ident)
 }
@@ -446,7 +451,7 @@ fn parse_error_enum(e: &mut syn::ItemEnum, errs: &mut Errors) -> Option<ErrorEnu
             "Z0112",
             &e.generics,
             "the error enum has generics",
-            "use unit or named-field variants in one enum",
+            NO_GENERICS,
         ));
     }
     let mut variants = Vec::new();
@@ -797,7 +802,12 @@ fn parse_event(
     }
     let mut ok = true;
     if !s.generics.params.is_empty() {
-        errs.push(error("Z0115", &s.generics, "the event has generics", fix));
+        errs.push(error(
+            "Z0115",
+            &s.generics,
+            "the event has generics",
+            NO_GENERICS,
+        ));
         ok = false;
     }
     if earlier

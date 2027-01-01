@@ -11,7 +11,7 @@ Everything a contract imports comes from `use zeno_contract::prelude::*;`. The p
 | `#[method(payable)]` | same | takes `&mut Ctx` (`Z0104`); may claim the deposit |
 | `#[method(returns(a, b))]` | same | names each output; the count equals the outputs (`Z0106`) |
 | `#[on_deposit]` | a function | one per module, takes only `ctx`, returns `()` or a `Result` with the error enum (`Z0121`) |
-| `#[contract_error]` | an enum | one per module, unit or named-field variants (`Z0112`); every variant has `= n` with `n >= 1` (`Z0109`), a unique code (`Z0110`) and a `///` line (`Z0111`) |
+| `#[contract_error]` | an enum | one per module, unit or named-field variants, no generics (`Z0112`); every variant has `= n` with `n >= 1` (`Z0109`), a unique code (`Z0110`) and a `///` line (`Z0111`) |
 | `#[event]` | a named-field struct | unique name, no generics (`Z0115`); the topic is `SHA3-256(name)` |
 | `#[indexed]` | an event field | at most 3 per event (`Z0113`); the type fits a 32-byte topic (`Z0114`) |
 | `#[storage(0xNN)]` | a `const NAME: Item<V> = Item::new();` | namespace is a literal from `0x01` to `0xff` (`Z0116`); the namespace and the lower-cased constant name are unique (`Z0117`); the type is `Item<V>` or `Map<K, V>` (`Z0120`) |
@@ -62,6 +62,8 @@ A read sees the call's earlier writes. A map key is a fixed-width type or a tupl
 | `&str` | `string` | `u32` length, then UTF-8 bytes | yes | no | no | no |
 
 All integers are big-endian. Key fields are fixed-width only; a key of more than 30 bytes in total is hashed.
+
+An event field that is not indexed and a field of an error variant take every type of the table. There a text or bytes field is `&'static str` or `&'static [u8]`, and holds a constant or an argument that is declared `&'static` too.
 
 An asset id with a non-zero byte in `[0:22]` aborts -1 as an argument and -6 from storage. `AssetId::from_zts` builds an id from a 10-byte ZTS.
 
